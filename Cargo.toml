@@ -1,0 +1,9 @@
+[package]
+name = "rv-devices"
+version = "0.1.0"
+edition = "2021"
+description = "Memory-mapped devices for rv64-emu (UART, CLINT, PLIC, framebuffer, virtio-MMIO) + SBI + system runner"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rv-core = { path = "../rv-core" }
