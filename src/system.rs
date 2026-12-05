@@ -578,10 +578,12 @@ mod tests {
 
     /// The sample hello ELF from the proven core's workspace. It
     /// prints three lines (UART, SBI putchar, SBI DBCN) and halts
-    /// with exit code 0.
+    /// with exit code 0. The path is relative to this crate's
+    /// manifest dir in the sibling-clone layout (`../rv-devices`
+    /// next to `riscv-emulator-android` under the same parent).
     fn hello_elf_path() -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../riscv-emulator-android/sample/hello/hello.elf")
+            .join("../riscv-emulator-android/sample/hello/hello.elf")
     }
 
     #[test]
