@@ -166,13 +166,20 @@ fn parse_elf(data: &[u8]) -> Result<(u64, Vec<Segment>), LoadError> {
 
 /// RISC-V Linux `PAGE_OFFSET`: the base of the kernel's direct map.
 /// A real vmlinux stores every PT_LOAD `p_paddr` as an *offset* from
-/// the start of RAM (`p_paddr = vaddr - PAGE_OFFSET`) and `e_entry`
-/// as a kernel virtual address (`0xffffffff80200000`), not as
-/// absolute physical addresses — loading them verbatim writes every
-/// segment below RAM_BASE and fails with `SegmentOutOfRam`. (Joel's
-/// `readelf -l` on his built vmlinux: p_paddr 0x0, 0xe00000,
-/// 0x1000000, 0x1200000, 0x1800000, 0x1a00000 — all below
-/// RAM_BASE; true physical address is RAM_BASE + p_paddr.)
+/// the start of the image (`p_paddr = vaddr - PAGE_OFFSET`) and
+/// `e_entry` as a kernel virtual address (`0xffffffff80000000`),
+/// not as absolute physical addresses — loading them verbatim writes
+/// every segment below RAM_BASE and fails with `SegmentOutOfRam`.
+/// (Joel's `readelf -l` on his built vmlinux: p_paddr 0x0, 0xe00000,
+/// 0x1000000, 0x1200000, 0x1800000, 0x1a00000 — all below RAM_BASE.)
+/// The image loads at `KERNEL_FLAT_LOAD` (RAM_BASE + 0x200000 =
+/// 0x80200000): that is where a flat Image loads, where QEMU's
+/// `-kernel` puts it, and where the kernel's link-time addresses
+/// (e.g. `gp`) are only valid — so the true physical address is
+/// `KERNEL_FLAT_LOAD + p_paddr`, and the entry is
+/// `KERNEL_FLAT_LOAD + (e_entry - PAGE_OFFSET)`. Relocating by
+/// RAM_BASE instead lands the whole image 2 MiB too low and the
+/// kernel dies in its first instructions.
 const LINUX_PAGE_OFFSET: u64 = 0xffff_ffff_8000_0000;
 
 /// Relocate a Linux-kernel ELF from kernel-virtual offsets to
@@ -185,17 +192,20 @@ const LINUX_PAGE_OFFSET: u64 = 0xffff_ffff_8000_0000;
 /// addresses and is left alone). The entry is translated
 /// independently whenever it lies in the kernel virtual range
 /// (>= `LINUX_PAGE_OFFSET`); an entry that is already a RAM
-/// address is left alone. Returned segments carry the relocated
-/// physical addresses and the returned entry is the physical
-/// entry point, so `LoadInfo` describes what was actually
-/// written and where the CPU starts.
+/// address is left alone. The image base is `KERNEL_FLAT_LOAD`
+/// (0x80200000), the same address the flat-Image path uses, so an
+/// ELF kernel and a flat Image of the same kernel start at the same
+/// address. Returned segments carry the relocated physical
+/// addresses and the returned entry is the physical entry point, so
+/// `LoadInfo` describes what was actually written and where the CPU
+/// starts.
 fn relocate_linux_kernel_elf(entry: u64, segments: Vec<Segment>) -> (u64, Vec<Segment>) {
     let relocate = !segments.is_empty() && segments.iter().all(|s| s.paddr < RAM_BASE);
     let segments = if relocate {
         segments
             .into_iter()
             .map(|mut s| {
-                s.paddr += RAM_BASE;
+                s.paddr += KERNEL_FLAT_LOAD;
                 s
             })
             .collect()
@@ -203,7 +213,7 @@ fn relocate_linux_kernel_elf(entry: u64, segments: Vec<Segment>) -> (u64, Vec<Se
         segments
     };
     let entry = if entry >= LINUX_PAGE_OFFSET {
-        RAM_BASE + (entry - LINUX_PAGE_OFFSET)
+        KERNEL_FLAT_LOAD + (entry - LINUX_PAGE_OFFSET)
     } else {
         entry
     };
@@ -1185,15 +1195,20 @@ mod tests {
     #[test]
     fn load_linux_kernel_relocates_vmlinux_offsets() {
         // Joel's real vmlinux (`readelf -l`): every PT_LOAD p_paddr
-        // is an offset from the start of RAM (0x0, 0xe00000,
+        // is an offset from the image start (0x0, 0xe00000,
         // 0x1000000, 0x1200000, 0x1800000, 0x1a00000) and e_entry is
-        // a kernel virtual address — before this fix the load was
-        // refused with "segment outside RAM".
+        // the kernel virtual address of the image start
+        // (0xffffffff80000000). The image base is KERNEL_FLAT_LOAD
+        // (0x80200000) — the same address the flat-Image path and
+        // QEMU use. Relocating by RAM_BASE instead landed the whole
+        // image 2 MiB too low (entry 0x80000000) and the kernel died
+        // in its first ~24 instructions.
         let elf = make_test_elf(
-            0xffff_ffff_8020_0000,
+            0xffff_ffff_8000_0000,
             &[
-                // 2 MiB header reservation: no file bytes, BSS only.
-                (0xffff_ffff_8000_0000, 0x0, &[], 0x200000),
+                // First segment: real file bytes at the image start,
+                // 2 MiB mostly BSS.
+                (0xffff_ffff_8000_0000, 0x0, &[0x11; 0x100], 0x200000),
                 (0xffff_ffff_80e0_0000, 0xe00000, &[0xAA; 0x1000], 0x1000),
                 (0xffff_ffff_8100_0000, 0x1000000, &[0xBB; 0x2000], 0x3000),
                 (0xffff_ffff_8120_0000, 0x1200000, &[0xCC; 0x100], 0x100),
@@ -1203,15 +1218,15 @@ mod tests {
         let info = emu
             .load_linux_kernel(&elf, None, "console=ttyS0")
             .expect("vmlinux-shaped ELF loads");
-        assert_eq!(info.entry, 0x8020_0000);
-        assert_eq!(emu.cpu.pc, 0x8020_0000);
+        assert_eq!(info.entry, KERNEL_FLAT_LOAD);
+        assert_eq!(emu.cpu.pc, KERNEL_FLAT_LOAD);
         assert_eq!(
             info.segments.iter().map(|s| s.paddr).collect::<Vec<_>>(),
             vec![
-                RAM_BASE,
-                RAM_BASE + 0xe00000,
-                RAM_BASE + 0x1000000,
-                RAM_BASE + 0x1200000,
+                KERNEL_FLAT_LOAD,
+                KERNEL_FLAT_LOAD + 0xe00000,
+                KERNEL_FLAT_LOAD + 0x1000000,
+                KERNEL_FLAT_LOAD + 0x1200000,
             ]
         );
         // File bytes landed at the relocated addresses; BSS zeroed.
@@ -1225,11 +1240,14 @@ mod tests {
         {
             let borrowed = emu.cpu.bus.inner().borrow();
             let ram = &borrowed.ram;
-            assert_eq!(&ram[0xe00000..0xe01000], &[0xAA; 0x1000][..]);
-            assert_eq!(&ram[0x1000000..0x1002000], &[0xBB; 0x2000][..]);
-            assert_eq!(&ram[0x1200000..0x1200100], &[0xCC; 0x100][..]);
+            // The 2 MiB below the image start stays zero.
             assert!(ram[0..0x200000].iter().all(|&b| b == 0));
-            assert!(ram[0x1002000..0x1003000].iter().all(|&b| b == 0));
+            assert_eq!(&ram[0x200000..0x200100], &[0x11; 0x100][..]);
+            assert!(ram[0x200100..0x400000].iter().all(|&b| b == 0));
+            assert_eq!(&ram[0x1000000..0x1001000], &[0xAA; 0x1000][..]);
+            assert_eq!(&ram[0x1200000..0x1202000], &[0xBB; 0x2000][..]);
+            assert_eq!(&ram[0x1400000..0x1400100], &[0xCC; 0x100][..]);
+            assert!(ram[0x1202000..0x1203000].iter().all(|&b| b == 0));
             assert_eq!(
                 &ram[(dtb_addr - RAM_BASE) as usize..(dtb_addr - RAM_BASE) as usize + 4],
                 &[0xd0, 0x0d, 0xfe, 0xed]
@@ -1240,6 +1258,56 @@ mod tests {
         assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb109);
         assert_eq!(emu.cpu.reg(10), 0);
         assert_eq!(emu.cpu.reg(11), dtb_addr);
+    }
+
+    #[test]
+    fn load_linux_kernel_entry_offset_within_image() {
+        // The entry translation is an offset from the image start
+        // too: an entry 2 MiB into the image starts 2 MiB past
+        // KERNEL_FLAT_LOAD, not at RAM_BASE + 2 MiB.
+        let elf = make_test_elf(
+            0xffff_ffff_8020_0000,
+            &[(0xffff_ffff_8000_0000, 0x0, &[0x11; 0x10], 0x10)],
+        );
+        let mut emu = SystemEmulator::with_default_ram();
+        let info = emu
+            .load_linux_kernel(&elf, None, "")
+            .expect("mid-image entry loads");
+        assert_eq!(info.entry, KERNEL_FLAT_LOAD + 0x200000);
+        assert_eq!(emu.cpu.pc, KERNEL_FLAT_LOAD + 0x200000);
+        assert_eq!(info.segments[0].paddr, KERNEL_FLAT_LOAD);
+    }
+
+    #[test]
+    fn load_linux_kernel_elf_and_flat_image_agree_on_load_address() {
+        // The ELF path and the flat-Image path must start the same
+        // kernel at the same address: KERNEL_FLAT_LOAD. Before the
+        // fix the ELF path started 2 MiB lower (RAM_BASE), so the
+        // same kernel booted flat but died instantly as an ELF.
+        let mut image = vec![0u8; 0x1000];
+        image[0..0x10].copy_from_slice(&[0x5A; 0x10]);
+        image[0x38..0x3c].copy_from_slice(b"RSC\x05");
+        let elf = make_test_elf(
+            0xffff_ffff_8000_0000,
+            &[(0xffff_ffff_8000_0000, 0x0, &[0x5A; 0x10], 0x10)],
+        );
+        let mut flat_emu = SystemEmulator::with_default_ram();
+        let flat_info = flat_emu
+            .load_linux_kernel(&image, None, "")
+            .expect("flat image loads");
+        let mut elf_emu = SystemEmulator::with_default_ram();
+        let elf_info = elf_emu
+            .load_linux_kernel(&elf, None, "")
+            .expect("ELF loads");
+        assert_eq!(flat_info.entry, KERNEL_FLAT_LOAD);
+        assert_eq!(elf_info.entry, KERNEL_FLAT_LOAD);
+        assert_eq!(elf_emu.cpu.pc, flat_emu.cpu.pc);
+        let flat_ram = flat_emu.cpu.bus.inner().borrow();
+        let elf_ram = elf_emu.cpu.bus.inner().borrow();
+        assert_eq!(
+            &flat_ram.ram[0x200000..0x200010],
+            &elf_ram.ram[0x200000..0x200010]
+        );
     }
 
     #[test]
@@ -1276,7 +1344,7 @@ mod tests {
             .expect("mixed-shape ELF loads");
         assert_eq!(info.entry, 0x8020_0000);
         assert_eq!(emu.cpu.pc, 0x8020_0000);
-        assert_eq!(info.segments[0].paddr, RAM_BASE + 0xe00000);
+        assert_eq!(info.segments[0].paddr, KERNEL_FLAT_LOAD + 0xe00000);
     }
 
     #[test]
