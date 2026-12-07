@@ -17,7 +17,11 @@
 //!   [`crate::dtb`]) sits 1 MiB below the top of RAM and lists all
 //!   N harts. OpenSBI-style handoff: a0 = hartid 0, a1 = DTB
 //!   address, delegation applied (`apply_handoff_delegation`),
-//!   S-mode entry.
+//!   S-mode entry. A real vmlinux stores its PT_LOAD `p_paddr` as
+//!   offsets from the start of RAM and `e_entry` as a kernel
+//!   virtual address; those are relocated to physical RAM (see
+//!   `relocate_linux_kernel_elf`) — a bare-metal ELF already
+//!   uses absolute physical addresses and is left alone.
 //! * The run loop steps the harts **round-robin, one step per hart
 //!   per round, strictly in hart order** — deterministic, no
 //!   wall-clock dependence: the same guest and the same input
@@ -158,6 +162,52 @@ fn parse_elf(data: &[u8]) -> Result<(u64, Vec<Segment>), LoadError> {
         });
     }
     Ok((entry, segments))
+}
+
+/// RISC-V Linux `PAGE_OFFSET`: the base of the kernel's direct map.
+/// A real vmlinux stores every PT_LOAD `p_paddr` as an *offset* from
+/// the start of RAM (`p_paddr = vaddr - PAGE_OFFSET`) and `e_entry`
+/// as a kernel virtual address (`0xffffffff80200000`), not as
+/// absolute physical addresses — loading them verbatim writes every
+/// segment below RAM_BASE and fails with `SegmentOutOfRam`. (Joel's
+/// `readelf -l` on his built vmlinux: p_paddr 0x0, 0xe00000,
+/// 0x1000000, 0x1200000, 0x1800000, 0x1a00000 — all below
+/// RAM_BASE; true physical address is RAM_BASE + p_paddr.)
+const LINUX_PAGE_OFFSET: u64 = 0xffff_ffff_8000_0000;
+
+/// Relocate a Linux-kernel ELF from kernel-virtual offsets to
+/// physical RAM addresses. Linux-kernel path ONLY — `load_elf`
+/// (bare-metal) never calls this.
+///
+/// All-or-nothing per ELF: segments are relocated only when *every*
+/// PT_LOAD `p_paddr` is below RAM_BASE (the vmlinux shape — a
+/// bare-metal kernel like RustOS already uses absolute physical
+/// addresses and is left alone). The entry is translated
+/// independently whenever it lies in the kernel virtual range
+/// (>= `LINUX_PAGE_OFFSET`); an entry that is already a RAM
+/// address is left alone. Returned segments carry the relocated
+/// physical addresses and the returned entry is the physical
+/// entry point, so `LoadInfo` describes what was actually
+/// written and where the CPU starts.
+fn relocate_linux_kernel_elf(entry: u64, segments: Vec<Segment>) -> (u64, Vec<Segment>) {
+    let relocate = !segments.is_empty() && segments.iter().all(|s| s.paddr < RAM_BASE);
+    let segments = if relocate {
+        segments
+            .into_iter()
+            .map(|mut s| {
+                s.paddr += RAM_BASE;
+                s
+            })
+            .collect()
+    } else {
+        segments
+    };
+    let entry = if entry >= LINUX_PAGE_OFFSET {
+        RAM_BASE + (entry - LINUX_PAGE_OFFSET)
+    } else {
+        entry
+    };
+    (entry, segments)
 }
 
 /// A flat RISC-V kernel Image has its header magic `RSC\x05` at
@@ -305,7 +355,18 @@ impl SystemEmulator {
         if segments.is_empty() {
             return Err(LoadError::BadElf("no PT_LOAD segments"));
         }
-        for seg in &segments {
+        self.write_segments(data, &segments)?;
+        self.reset_cpu(entry);
+        Ok(LoadInfo { entry, segments })
+    }
+
+    /// Write PT_LOAD segments into RAM: file bytes, then BSS zeroing
+    /// for `mem_size` past `file_size`. Shared by the bare-metal
+    /// and Linux-kernel ELF paths — only the addresses differ (the
+    /// kernel path relocates first, see
+    /// [`relocate_linux_kernel_elf`]).
+    fn write_segments(&mut self, data: &[u8], segments: &[Segment]) -> Result<(), LoadError> {
+        for seg in segments {
             if seg.file_size > 0 {
                 let off = seg.file_offset as usize;
                 let len = seg.file_size as usize;
@@ -333,6 +394,21 @@ impl SystemEmulator {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// ELF load for a Linux kernel: like `load_elf`, but a vmlinux's
+    /// segments/entry are relocated from kernel-virtual offsets to
+    /// physical RAM first (see [`relocate_linux_kernel_elf`]).
+    /// Bare-metal kernels already use absolute physical addresses,
+    /// so relocation leaves them untouched.
+    fn load_kernel_elf(&mut self, data: &[u8]) -> Result<LoadInfo, LoadError> {
+        let (entry, segments) = parse_elf(data)?;
+        if segments.is_empty() {
+            return Err(LoadError::BadElf("no PT_LOAD segments"));
+        }
+        let (entry, segments) = relocate_linux_kernel_elf(entry, segments);
+        self.write_segments(data, &segments)?;
         self.reset_cpu(entry);
         Ok(LoadInfo { entry, segments })
     }
@@ -358,17 +434,20 @@ impl SystemEmulator {
     /// The kernel may be an ELF (vmlinux) or a flat RISC-V Image
     /// binary (Debian's riscv64 kernels ship as PE/EFI-stubbed
     /// Images — the Image header magic `RSC\x05` at offset 0x38 is
-    /// detected and the file is loaded flat at 0x80200000). Either
-    /// way the kernel is entered in S-mode, as if handed off by SBI
-    /// firmware (OpenSBI): a bare-metal ELF loaded with `load_elf`
-    /// starts in M-mode instead.
+    /// detected and the file is loaded flat at 0x80200000). A
+    /// vmlinux ELF is relocated from kernel-virtual offsets to
+    /// physical RAM (see [`relocate_linux_kernel_elf`]); the image
+    /// must end below the DTB/initrd reservation at the top of RAM.
+    /// Either way the kernel is entered in S-mode, as if handed off
+    /// by SBI firmware (OpenSBI): a bare-metal ELF loaded with
+    /// `load_elf` starts in M-mode instead.
     pub fn load_linux_kernel(
         &mut self,
         kernel: &[u8],
         initrd: Option<&[u8]>,
         bootargs: &str,
     ) -> Result<LoadInfo, LoadError> {
-        let info = match self.load_elf(kernel) {
+        let info = match self.load_kernel_elf(kernel) {
             Ok(info) => info,
             Err(_) if is_flat_image(kernel) => {
                 // Flat Image: load at 0x80200000 (RAM_BASE + 0x200000).
@@ -389,13 +468,30 @@ impl SystemEmulator {
             }
             Err(e) => return Err(e),
         };
-        // Initrd goes just below the DTB.
+        // The DTB (and the initrd, when present) live at the top of
+        // RAM; the kernel image must not reach them, or the DTB /
+        // initrd write below would silently overwrite kernel bytes.
+        // A relocated vmlinux is ~30-40 MiB and ends far below the
+        // DTB at 1 MiB below the top of RAM, but check it instead
+        // of assuming it.
         let dtb_addr = RAM_BASE + self.ram_size - DTB_OFFSET_FROM_TOP;
+        let reserved_start = match &initrd {
+            Some(initrd) => dtb_addr
+                .checked_sub(initrd.len() as u64)
+                .ok_or(LoadError::SegmentOutOfRam)?,
+            None => dtb_addr,
+        };
+        if info
+            .segments
+            .iter()
+            .any(|seg| seg.paddr.saturating_add(seg.mem_size) > reserved_start)
+        {
+            return Err(LoadError::SegmentOutOfRam);
+        }
+        // Initrd goes just below the DTB.
         let mut initrd_range = None;
         if let Some(initrd) = initrd {
-            let start = dtb_addr
-                .checked_sub(initrd.len() as u64)
-                .ok_or(LoadError::SegmentOutOfRam)?;
+            let start = reserved_start;
             if !self.cpu.bus.inner().borrow_mut().write_ram(start, initrd) {
                 return Err(LoadError::SegmentOutOfRam);
             }
@@ -1041,6 +1137,179 @@ mod tests {
         assert_eq!(
             emu.cpu.reg(11),
             RAM_BASE + emu.ram_size - DTB_OFFSET_FROM_TOP
+        );
+    }
+
+    /// Build a minimal ELF64-LE RISC-V executable in memory for
+    /// loader tests. `segments` are (p_vaddr, p_paddr, file bytes,
+    /// mem_size); file bytes are laid out in file order after the
+    /// program headers.
+    fn make_test_elf(entry: u64, segments: &[(u64, u64, &[u8], u64)]) -> Vec<u8> {
+        let phnum = segments.len();
+        let phoff = 64u64;
+        let mut data_off = phoff + 56 * phnum as u64;
+        let mut offsets = Vec::with_capacity(phnum);
+        for (_, _, bytes, _) in segments {
+            offsets.push(data_off);
+            data_off += bytes.len() as u64;
+        }
+        let mut elf = vec![0u8; data_off as usize];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // 64-bit
+        elf[5] = 1; // little-endian
+        elf[6] = 1; // ELF version
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&243u16.to_le_bytes()); // EM_RISCV
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&entry.to_le_bytes());
+        elf[32..40].copy_from_slice(&phoff.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+        for (i, (vaddr, paddr, bytes, memsz)) in segments.iter().enumerate() {
+            let off = phoff as usize + i * 56;
+            elf[off..off + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            elf[off + 4..off + 8].copy_from_slice(&5u32.to_le_bytes()); // R+X
+            elf[off + 8..off + 16].copy_from_slice(&offsets[i].to_le_bytes());
+            elf[off + 16..off + 24].copy_from_slice(&vaddr.to_le_bytes());
+            elf[off + 24..off + 32].copy_from_slice(&paddr.to_le_bytes());
+            elf[off + 32..off + 40].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            elf[off + 40..off + 48].copy_from_slice(&memsz.to_le_bytes());
+            elf[off + 48..off + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+            let start = offsets[i] as usize;
+            elf[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+        elf
+    }
+
+    #[test]
+    fn load_linux_kernel_relocates_vmlinux_offsets() {
+        // Joel's real vmlinux (`readelf -l`): every PT_LOAD p_paddr
+        // is an offset from the start of RAM (0x0, 0xe00000,
+        // 0x1000000, 0x1200000, 0x1800000, 0x1a00000) and e_entry is
+        // a kernel virtual address — before this fix the load was
+        // refused with "segment outside RAM".
+        let elf = make_test_elf(
+            0xffff_ffff_8020_0000,
+            &[
+                // 2 MiB header reservation: no file bytes, BSS only.
+                (0xffff_ffff_8000_0000, 0x0, &[], 0x200000),
+                (0xffff_ffff_80e0_0000, 0xe00000, &[0xAA; 0x1000], 0x1000),
+                (0xffff_ffff_8100_0000, 0x1000000, &[0xBB; 0x2000], 0x3000),
+                (0xffff_ffff_8120_0000, 0x1200000, &[0xCC; 0x100], 0x100),
+            ],
+        );
+        let mut emu = SystemEmulator::with_default_ram();
+        let info = emu
+            .load_linux_kernel(&elf, None, "console=ttyS0")
+            .expect("vmlinux-shaped ELF loads");
+        assert_eq!(info.entry, 0x8020_0000);
+        assert_eq!(emu.cpu.pc, 0x8020_0000);
+        assert_eq!(
+            info.segments.iter().map(|s| s.paddr).collect::<Vec<_>>(),
+            vec![
+                RAM_BASE,
+                RAM_BASE + 0xe00000,
+                RAM_BASE + 0x1000000,
+                RAM_BASE + 0x1200000,
+            ]
+        );
+        // File bytes landed at the relocated addresses; BSS zeroed.
+        // No collision with the DTB reservation at the top of RAM,
+        // and the DTB is really there.
+        let dtb_addr = RAM_BASE + emu.ram_size - DTB_OFFSET_FROM_TOP;
+        assert!(info
+            .segments
+            .iter()
+            .all(|s| s.paddr + s.mem_size <= dtb_addr));
+        {
+            let borrowed = emu.cpu.bus.inner().borrow();
+            let ram = &borrowed.ram;
+            assert_eq!(&ram[0xe00000..0xe01000], &[0xAA; 0x1000][..]);
+            assert_eq!(&ram[0x1000000..0x1002000], &[0xBB; 0x2000][..]);
+            assert_eq!(&ram[0x1200000..0x1200100], &[0xCC; 0x100][..]);
+            assert!(ram[0..0x200000].iter().all(|&b| b == 0));
+            assert!(ram[0x1002000..0x1003000].iter().all(|&b| b == 0));
+            assert_eq!(
+                &ram[(dtb_addr - RAM_BASE) as usize..(dtb_addr - RAM_BASE) as usize + 4],
+                &[0xd0, 0x0d, 0xfe, 0xed]
+            );
+        }
+        // S-mode handoff as usual.
+        assert_eq!(emu.cpu.privilege, PrivilegeMode::Supervisor);
+        assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb109);
+        assert_eq!(emu.cpu.reg(10), 0);
+        assert_eq!(emu.cpu.reg(11), dtb_addr);
+    }
+
+    #[test]
+    fn load_linux_kernel_keeps_absolute_addresses() {
+        // RustOS-shaped ELF: absolute p_paddr, RAM entry — the
+        // relocation must leave it exactly as before.
+        let elf = make_test_elf(
+            0x8020_0000,
+            &[(0x8020_0000, 0x8020_0000, &[0x11; 0x80], 0x100)],
+        );
+        let mut emu = SystemEmulator::with_default_ram();
+        let info = emu
+            .load_linux_kernel(&elf, None, "")
+            .expect("absolute ELF loads");
+        assert_eq!(info.entry, 0x8020_0000);
+        assert_eq!(emu.cpu.pc, 0x8020_0000);
+        assert_eq!(info.segments[0].paddr, 0x8020_0000);
+        let borrowed = emu.cpu.bus.inner().borrow();
+        assert_eq!(&borrowed.ram[0x200000..0x200080], &[0x11; 0x80][..]);
+        assert!(borrowed.ram[0x200080..0x200100].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn load_linux_kernel_keeps_ram_entry_when_segments_relocate() {
+        // Mixed shape: segments are RAM offsets but the entry is
+        // already a physical RAM address — the entry is left alone.
+        let elf = make_test_elf(
+            0x8020_0000,
+            &[(0xffff_ffff_80e0_0000, 0xe00000, &[0xAA; 0x10], 0x10)],
+        );
+        let mut emu = SystemEmulator::with_default_ram();
+        let info = emu
+            .load_linux_kernel(&elf, None, "")
+            .expect("mixed-shape ELF loads");
+        assert_eq!(info.entry, 0x8020_0000);
+        assert_eq!(emu.cpu.pc, 0x8020_0000);
+        assert_eq!(info.segments[0].paddr, RAM_BASE + 0xe00000);
+    }
+
+    #[test]
+    fn load_elf_does_not_relocate_vmlinux_offsets() {
+        // The relocation is Linux-kernel-path only: bare-metal
+        // load_elf still takes p_paddr literally, so a
+        // vmlinux-shaped ELF is still refused there.
+        let elf = make_test_elf(
+            0xffff_ffff_8020_0000,
+            &[(0xffff_ffff_8000_0000, 0x0, &[], 0x200000)],
+        );
+        let mut emu = SystemEmulator::with_default_ram();
+        assert_eq!(emu.load_elf(&elf), Err(LoadError::SegmentOutOfRam));
+    }
+
+    #[test]
+    fn load_linux_kernel_rejects_image_reaching_the_dtb() {
+        // A segment whose memory image runs into the DTB reservation
+        // at the top of RAM is refused instead of letting the DTB
+        // write clobber it.
+        let elf = make_test_elf(
+            0xffff_ffff_8020_0000,
+            &[(
+                0xffff_ffff_8000_0000,
+                0x0,
+                &[0xAA; 0x10],
+                0x8000000, // 128 MiB image
+            )],
+        );
+        let mut emu = SystemEmulator::with_default_ram();
+        assert_eq!(
+            emu.load_linux_kernel(&elf, None, ""),
+            Err(LoadError::SegmentOutOfRam)
         );
     }
 
