@@ -28,6 +28,7 @@
 //! a guest failure, not a hang: the run stops with `Failed`.
 
 use std::fmt;
+use std::sync::mpsc::Receiver;
 
 use rv_core::{
     Cpu, CsrFile, MemoryBus, PrivilegeMode, StepOutcome, Sv39Memory, TrapKind, CSR_MISA, MIP_MEIP,
@@ -192,6 +193,12 @@ pub struct SystemEmulator {
     pub ram_size: u64,
     /// Address of the DTB built for a Linux boot, if any.
     pub dtb_addr: Option<u64>,
+    /// Host-stdin bytes queued by the CLI's reader thread (see
+    /// `set_stdin_receiver`): drained into the UART once per run
+    /// step. `None` when nothing feeds stdin (headless runs, the
+    /// GUI) — the prompt still comes up, it just never gets typed
+    /// input.
+    stdin_rx: Option<Receiver<u8>>,
     /// The mtimecmp value whose timer firing was already forwarded
     /// to STIP: MTIP stays suppressed until the guest programs a
     /// different mtimecmp (see [`SystemEmulator::pump`]).
@@ -206,6 +213,7 @@ impl SystemEmulator {
             cpu,
             ram_size,
             dtb_addr: None,
+            stdin_rx: None,
             mtip_forwarded_mtimecmp: None,
         }
     }
@@ -348,6 +356,18 @@ impl SystemEmulator {
         self.cpu.bus.inner().push_input(b);
     }
 
+    /// Wire host stdin into the guest UART: bytes the sender's
+    /// thread reads from host stdin are drained into the UART
+    /// once per run step (see [`SystemEmulator::pump`]). The
+    /// reader thread lives in the caller (the CLI spawns one that
+    /// blocks on stdin and forwards bytes over the channel); the
+    /// emulation loop itself never blocks on stdin. Drop the
+    /// sender (or just never send) and the guest runs headless
+    /// exactly as before.
+    pub fn set_stdin_receiver(&mut self, rx: Receiver<u8>) {
+        self.stdin_rx = Some(rx);
+    }
+
     /// Mirror the guest UART output to host stdout (the CLI enables
     /// this for `--system` / `--kernel` runs).
     pub fn set_uart_echo(&mut self, echo: bool) {
@@ -389,6 +409,15 @@ impl SystemEmulator {
         self.cpu.set_interrupt_pending(MIP_SEIP, seip);
         self.cpu.set_interrupt_pending(MIP_STIP, stip);
         self.cpu.bus.inner().pump_input();
+        // Host stdin forwarding: drain whatever the CLI's reader
+        // thread has queued into the UART (raising its PLIC IRQ,
+        // as `push_input` does). `try_recv` never blocks, so a
+        // quiet stdin costs one empty channel poll per step.
+        if let Some(rx) = &self.stdin_rx {
+            while let Ok(b) = rx.try_recv() {
+                self.cpu.bus.inner().push_input(b);
+            }
+        }
     }
 
     /// The minimal M-mode firmware for a machine interrupt taken
@@ -447,29 +476,50 @@ impl SystemEmulator {
                         };
                     }
                 }
-                StepOutcome::Ecall(kind) => match kind {
-                    TrapKind::EcallS | TrapKind::EcallU => {
-                        if crate::sbi::handle_sbi(&mut self.cpu) {
-                            // The ECALL was taken as a trap (mepc =
-                            // the ECALL, MPP = the caller). Advance
-                            // past it and return to the caller.
-                            self.cpu.return_from_ecall();
-                        } else {
-                            return SystemRunResult {
-                                outcome: SystemOutcome::Failed("SBI call not handled".to_string()),
-                                steps: steps + 1,
-                            };
+                StepOutcome::Ecall(kind) => {
+                    // Only an ECALL that actually trapped to
+                    // M-mode is an SBI call for this runner. A
+                    // delegated ECALL — ECALL-U with medeleg bit
+                    // 8 set, as Linux/RustOS set it — was already
+                    // delivered to the S-mode handler at stvec by
+                    // take_trap, and the kernel owns it: it is a
+                    // syscall, not SBI. Handling it as SBI used
+                    // to swallow the syscall (handle_sbi answered
+                    // NOT_SUPPORTED for the syscall number) and
+                    // return_from_ecall then jumped to the stale
+                    // MEPC+4 — the kernel's last SBI return
+                    // address — in U-mode, faulting the next
+                    // fetch. So: M-mode after the step means
+                    // firmware call; S-mode means delegated to
+                    // the kernel — just keep running.
+                    if self.cpu.privilege == PrivilegeMode::Machine {
+                        match kind {
+                            TrapKind::EcallS | TrapKind::EcallU => {
+                                if crate::sbi::handle_sbi(&mut self.cpu) {
+                                    // The ECALL was taken as a trap (mepc =
+                                    // the ECALL, MPP = the caller). Advance
+                                    // past it and return to the caller.
+                                    self.cpu.return_from_ecall();
+                                } else {
+                                    return SystemRunResult {
+                                        outcome: SystemOutcome::Failed(
+                                            "SBI call not handled".to_string(),
+                                        ),
+                                        steps: steps + 1,
+                                    };
+                                }
+                            }
+                            _ => {
+                                return SystemRunResult {
+                                    outcome: SystemOutcome::Failed(
+                                        "ECALL from M-mode with no firmware".to_string(),
+                                    ),
+                                    steps: steps + 1,
+                                };
+                            }
                         }
                     }
-                    _ => {
-                        return SystemRunResult {
-                            outcome: SystemOutcome::Failed(
-                                "ECALL from M-mode with no firmware".to_string(),
-                            ),
-                            steps: steps + 1,
-                        };
-                    }
-                },
+                }
                 StepOutcome::Ebreak => {
                     // The proven core's halt convention: a0 = 0xdead,
                     // exit code in a1.
@@ -503,9 +553,20 @@ impl SystemEmulator {
                 }
                 StepOutcome::Waiting => {
                     // No instruction executed: advance time so a
-                    // timer can wake the CPU (10,000 cycles = 1,000
-                    // mtime ticks per waiting step).
+                    // timer can wake the CPU (10,000 cycles = 10,000
+                    // mtime ticks per waiting step — the CLINT ticks
+                    // 1:1 with cycles, so `time` == `mtime`). The
+                    // cycle counter advances by the same amount:
+                    // `time` is the cycle count, and if only `mtime`
+                    // jumped, `mtime` would run ahead of `time` and
+                    // every SBI re-arm (deadline = `time` + 100k)
+                    // would land behind `mtime` — the tick would
+                    // fire immediately, forever, and the scheduler
+                    // would preempt every task every couple of
+                    // steps (TOTAL_TICKS hit 193,907 in a 400M-step
+                    // boot that way, and init starved).
                     self.cpu.bus.inner().clint.tick(10_000);
+                    self.cpu.cycles = self.cpu.cycles.wrapping_add(10_000);
                 }
                 StepOutcome::Halted => {
                     return SystemRunResult {
@@ -610,6 +671,62 @@ mod tests {
     }
 
     #[test]
+    fn delegated_ecall_u_reaches_the_s_mode_handler() {
+        // Regression: a delegated ECALL-U is a syscall to the
+        // S-mode kernel, NOT an SBI call. The runner used to
+        // treat every ECALL as SBI: handle_sbi answered
+        // NOT_SUPPORTED for the syscall number and
+        // return_from_ecall jumped to the stale MEPC+4 in
+        // U-mode (RustOS init died on its first getpid with an
+        // instruction page fault at the kernel's last SBI
+        // return address). Hand-assembled guest (bare mode,
+        // satp=0): S-mode installs stvec, drops to U-mode with
+        // sepc=ucode; U-mode does one ECALL; the S handler
+        // writes 'S' to the UART, advances sepc by 4 and srets;
+        // U-mode then halts with exit code 0.
+        fn put(buf: &mut [u8], off: usize, w: u32) {
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut blob = vec![0u8; 0x214];
+        // S-mode setup at 0x80200000.
+        put(&mut blob, 0x000, 0x0000_0297); // auipc t0, 0
+        put(&mut blob, 0x004, 0x1002_8293); // addi t0, t0, 0x100 (handler)
+        put(&mut blob, 0x008, 0x1052_9073); // csrw stvec, t0
+        put(&mut blob, 0x00c, 0x0000_0297); // auipc t0, 0 (t0 = 0x8020000c)
+        put(&mut blob, 0x010, 0x1f42_8293); // addi t0, t0, 0x1f4 (ucode)
+        put(&mut blob, 0x014, 0x1412_9073); // csrw sepc, t0
+        put(&mut blob, 0x018, 0x0200_0313); // addi t1, x0, 0x20 (SPIE)
+        put(&mut blob, 0x01c, 0x1003_1073); // csrw sstatus, t1
+        put(&mut blob, 0x020, 0x1020_0073); // sret
+                                            // S-mode handler at 0x80200100.
+        put(&mut blob, 0x100, 0x1000_0537); // lui a0, 0x10000 (UART)
+        put(&mut blob, 0x104, 0x0530_0593); // addi a1, x0, 'S'
+        put(&mut blob, 0x108, 0x00b5_0023); // sb a1, 0(a0)
+        put(&mut blob, 0x10c, 0x1410_22f3); // csrr t0, sepc
+        put(&mut blob, 0x110, 0x0042_8293); // addi t0, t0, 4
+        put(&mut blob, 0x114, 0x1412_9073); // csrw sepc, t0
+        put(&mut blob, 0x118, 0x1020_0073); // sret
+                                            // U-mode code at 0x80200200.
+        put(&mut blob, 0x200, 0x0000_0073); // ecall
+        put(&mut blob, 0x204, 0x0000_e537); // lui a0, 0xe (a0 = 0xe000)
+        put(&mut blob, 0x208, 0xead5_0513); // addi a0, a0, -0x153 (0xdead)
+        put(&mut blob, 0x20c, 0x0000_0593); // addi a1, x0, 0
+        put(&mut blob, 0x210, 0x0010_0073); // ebreak (halt 0)
+        let mut emu = SystemEmulator::with_default_ram();
+        assert!(emu.load_binary(&blob, 0x8020_0000));
+        emu.cpu.pc = 0x8020_0000;
+        emu.cpu.privilege = PrivilegeMode::Supervisor;
+        // Firmware delegates ECALL-U to S-mode, as Linux/RustOS expect.
+        emu.cpu.csrs.raw_write(CSR_MEDELEG, 0x100);
+        let result = emu.run(SystemRunOptions {
+            max_steps: 1_000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Halted(0));
+        assert_eq!(emu.uart_output(), b"S");
+    }
+
+    #[test]
     fn load_linux_kernel_flat_image_layout() {
         // A fake flat Image: magic RSC\x05 at 0x38, 0x1000 bytes.
         let mut image = vec![0u8; 0x1000];
@@ -679,6 +796,22 @@ mod tests {
         image[0x38..0x3c].copy_from_slice(b"RSC\x05");
         assert!(emu.load_elf(&image).is_err());
         assert!(emu.load_linux_kernel(&image, None, "").is_ok());
+    }
+
+    #[test]
+    fn stdin_receiver_feeds_the_uart() {
+        let mut emu = SystemEmulator::with_default_ram();
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        emu.set_stdin_receiver(rx);
+        tx.send(b'k').unwrap();
+        tx.send(b'\n').unwrap();
+        emu.pump();
+        // Both bytes reached the UART FIFO and raised its IRQ.
+        assert_eq!(emu.cpu.bus.inner().uart.input.len(), 2);
+        assert_ne!(emu.cpu.bus.inner().plic.pending & (1 << 10), 0);
+        // A second pump with nothing queued changes nothing.
+        emu.pump();
+        assert_eq!(emu.cpu.bus.inner().uart.input.len(), 2);
     }
 
     #[test]

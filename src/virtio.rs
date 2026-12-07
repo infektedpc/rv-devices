@@ -2,10 +2,26 @@
 //!
 //! Ported from the proven core's `devices.rs`: split virtqueue
 //! (descriptor table, avail ring, used ring) shared by all three
-//! devices, legacy virtio-mmio (version 2) at 0x1000_1000 +
-//! slot*0x1000 — slot 0 = virtio-blk (device 2), slot 1 =
-//! virtio-gpu (device 16), slot 2 = virtio-input (device 18),
-//! slot 3 = unused.
+//! devices. The transport is dual-mode, like QEMU's virtio-mmio:
+//! legacy (version 1) by default — queues programmed with
+//! QueueNum/QueueAlign/QueuePFN, one contiguous block per queue —
+//! and modern (version 2) via `VirtioMmio::new_modern` — queues
+//! programmed with Desc/Avail/Used + QueueReady, `VERSION_1`
+//! offered. Slots at 0x1000_1000 + slot*0x1000: slot 0 =
+//! virtio-blk (device 2), slot 1 = virtio-gpu (device 16),
+//! slot 2 = virtio-input (device 18), slot 3 = unused.
+//
+//! The register map is QEMU's (spec §4.2.2): Magic 0x000, Version
+//! 0x004, DeviceID 0x008, VendorID 0x00c, DeviceFeatures 0x010,
+//! DeviceFeaturesSel 0x014, DriverFeatures 0x020,
+//! DriverFeaturesSel 0x024, GuestPageSize 0x028 (legacy),
+//! QueueSel 0x030, QueueNumMax 0x034, QueueNum 0x038, QueueAlign
+//! 0x03c (legacy), QueuePFN 0x040 (legacy), QueueReady 0x044
+//! (modern), QueueNotify 0x050, InterruptStatus 0x060,
+//! InterruptACK 0x064, Status 0x070, QueueDescLow/High
+//! 0x080/0x084, QueueDriverLow/High 0x090/0x094,
+//! QueueDeviceLow/High 0x0a0/0x0a4, ConfigGeneration 0x0fc,
+//! Config 0x100+.
 //!
 //! Virtio-gpu implements the 2D command set only (GET_DISPLAY_INFO,
 //! RESOURCE_CREATE_2D, ATTACH/DETACH_BACKING, SET_SCANOUT,
@@ -88,23 +104,51 @@ pub fn ram_slice_mut(ram: &mut [u8], addr: u64, len: usize) -> Option<&mut [u8]>
     Some(&mut ram[off..off + len])
 }
 
+/// Offset of the used ring inside a legacy queue block: the first
+/// 4096-byte boundary after the descriptor table (`queue_size` ×
+/// 16 bytes) and the avail ring (4 + `queue_size` × 2 + 2 bytes).
+/// The legacy queue layout (one contiguous block per queue) puts
+/// the descriptor table at +0, the avail ring right after it, and
+/// the used ring here. Same formula as RustOS's
+/// `legacy_used_offset` — the device and the driver must derive
+/// the same address from the block's PFN.
+pub const fn legacy_used_offset(queue_size: u16) -> usize {
+    let desc = queue_size as usize * 16;
+    let avail = 4 + queue_size as usize * 2 + 2;
+    (desc + avail).div_ceil(4096) * 4096
+}
+
 /// A single split virtqueue (host side).
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct VirtQueue {
     pub num: u16,
     pub ready: bool,
     pub desc_addr: u64,
     pub avail_addr: u64,
     pub used_addr: u64,
+    /// Legacy queue alignment (QueueAlign register, default 4096).
+    pub align: u32,
     pub last_avail_idx: u16,
     pub used_idx: u16,
+}
+
+impl Default for VirtQueue {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl VirtQueue {
     pub fn new() -> Self {
         Self {
             num: 256,
-            ..Default::default()
+            ready: false,
+            desc_addr: 0,
+            avail_addr: 0,
+            used_addr: 0,
+            align: 4096,
+            last_avail_idx: 0,
+            used_idx: 0,
         }
     }
 
@@ -146,7 +190,17 @@ impl VirtQueue {
 // ---------------------------------------------------------------------------
 
 pub const VIRTIO_MAGIC: u32 = 0x7472_6976; // "virt"
-pub const VIRTIO_VERSION: u32 = 2;
+/// Legacy transport version (virtio 0.9 queue layout).
+pub const VIRTIO_VERSION_LEGACY: u32 = 1;
+/// Modern transport version (virtio 1.x).
+pub const VIRTIO_VERSION_MODERN: u32 = 2;
+/// Feature bit 32: the device speaks the modern (1.x) transport.
+/// A modern-mode device MUST offer it; a legacy device never does.
+pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+/// virtio-blk feature bit 9: the device supports FLUSH requests.
+pub const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
+/// Largest queue size the device offers (QueueNumMax).
+pub const VIRTIO_QUEUE_NUM_MAX: u16 = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VirtioDeviceKind {
@@ -159,6 +213,23 @@ pub enum VirtioDeviceKind {
 pub struct VirtioMmio {
     pub kind: VirtioDeviceKind,
     pub device_id: u32,
+    /// True for the legacy transport (version 1): queues are
+    /// programmed with QueueNum/QueueAlign/QueuePFN and the
+    /// device reports version 1, like QEMU on Joel's box. False
+    /// for the modern transport (version 2): queues are
+    /// programmed with Desc/Avail/Used + QueueReady, and the
+    /// device offers `VIRTIO_F_VERSION_1`.
+    pub legacy: bool,
+    /// `ctz32` of the last GuestPageSize write (legacy only): the
+    /// device turns a QueuePFN into a queue address as
+    /// PFN << guest_page_shift. 0 until the guest writes
+    /// GuestPageSize, and reset to 0 by a device reset — QEMU's
+    /// behaviour (a guest that never writes it gets its queues
+    /// at the raw PFN).
+    pub guest_page_shift: u32,
+    /// The last GuestPageSize value written (legacy only), read
+    /// back at 0x028; 0 until the guest writes it.
+    pub guest_page_size: u32,
     pub features: u64,
     pub driver_features: u64,
     pub feature_sel: u32,
@@ -175,16 +246,41 @@ pub struct VirtioMmio {
 }
 
 impl VirtioMmio {
+    /// A legacy (version 1) device — the default, matching QEMU
+    /// on Joel's box (version 1 on every slot) and therefore the
+    /// transport RustOS's drivers take on real hardware.
     pub fn new(kind: VirtioDeviceKind) -> Self {
+        Self::new_mode(kind, true)
+    }
+
+    /// A modern (version 2) device, offering `VIRTIO_F_VERSION_1`.
+    pub fn new_modern(kind: VirtioDeviceKind) -> Self {
+        Self::new_mode(kind, false)
+    }
+
+    fn new_mode(kind: VirtioDeviceKind, legacy: bool) -> Self {
         let (device_id, features) = match kind {
-            VirtioDeviceKind::Block => (2, 0u64),
-            VirtioDeviceKind::Gpu => (16, 0u64),
-            VirtioDeviceKind::Input => (18, 0u64),
+            // Legacy blk offers FLUSH; modern blk offers FLUSH
+            // plus VERSION_1. Gpu/input offer VERSION_1 only in
+            // modern mode (no device-specific features either way).
+            VirtioDeviceKind::Block => (
+                2,
+                if legacy {
+                    VIRTIO_BLK_F_FLUSH
+                } else {
+                    VIRTIO_BLK_F_FLUSH | VIRTIO_F_VERSION_1
+                },
+            ),
+            VirtioDeviceKind::Gpu => (16, if legacy { 0 } else { VIRTIO_F_VERSION_1 }),
+            VirtioDeviceKind::Input => (18, if legacy { 0 } else { VIRTIO_F_VERSION_1 }),
             VirtioDeviceKind::Unused => (0, 0),
         };
         Self {
             kind,
             device_id,
+            legacy,
+            guest_page_shift: 0,
+            guest_page_size: 0,
             features,
             driver_features: 0,
             feature_sel: 0,
@@ -214,7 +310,19 @@ impl VirtioMmio {
 
     pub fn reset(&mut self) {
         let kind = self.kind;
-        *self = Self::new(kind);
+        let legacy = self.legacy;
+        // A device reset clears negotiated state, not the backend:
+        // the block device keeps its disk image across a reset
+        // (QEMU keeps the drive attached). Without this, the
+        // guest's init reset — the first step of every driver's
+        // bring-up — would unmount the disk it is about to use
+        // (capacity back to 0, every read OutOfRange).
+        let disk = self.blk.take().map(|b| (b.disk, b.capacity_sectors));
+        *self = Self::new_mode(kind, legacy);
+        if let (Some(blk), Some((image, sectors))) = (&mut self.blk, disk) {
+            blk.disk = image;
+            blk.capacity_sectors = sectors;
+        }
     }
 
     fn queue(&mut self) -> &mut VirtQueue {
@@ -228,7 +336,13 @@ impl VirtioMmio {
     pub fn read(&mut self, offset: u64) -> u32 {
         match offset {
             0x000 => VIRTIO_MAGIC,
-            0x004 => VIRTIO_VERSION,
+            0x004 => {
+                if self.legacy {
+                    VIRTIO_VERSION_LEGACY
+                } else {
+                    VIRTIO_VERSION_MODERN
+                }
+            }
             0x008 => self.device_id,
             0x00c => 0x554d, // "UM" vendor
             0x010 => {
@@ -238,11 +352,16 @@ impl VirtioMmio {
                     (self.features >> 32) as u32
                 }
             }
-            0x034 => self.queue().num as u32,
-            0x03c => self.queue().ready as u32,
-            0x044 => self.interrupt_status,
-            0x04c => self.status,
-            0x090 => self.config_gen,
+            // Legacy-only registers: read back what the guest wrote
+            // (0 / the default until then).
+            0x028 => self.guest_page_size,
+            0x034 => VIRTIO_QUEUE_NUM_MAX as u32,
+            0x038 => self.queue().num as u32,
+            0x03c => self.queue().align,
+            0x044 => self.queue().ready as u32,
+            0x060 => self.interrupt_status,
+            0x070 => self.status,
+            0x0fc => self.config_gen,
             0x100.. => self.read_config(offset - 0x100),
             _ => 0,
         }
@@ -261,38 +380,81 @@ impl VirtioMmio {
                 }
             }
             0x024 => self.driver_feature_sel = value,
+            0x028 => {
+                // GuestPageSize (legacy only): the shift the device
+                // applies to a QueuePFN. A 0 write leaves the shift
+                // at 0 (QEMU's ctz32(0) is 32, but no guest writes
+                // 0 — and a shift of 32 would place every queue
+                // out of reach).
+                self.guest_page_size = value;
+                if value != 0 {
+                    self.guest_page_shift = value.trailing_zeros();
+                }
+            }
             0x030 => self.queue_sel = value,
             0x038 => self.queue().num = value as u16,
-            0x03c => self.queue().ready = value != 0,
-            0x048 => self.interrupt_status &= !value,
-            0x04c => {
+            0x03c => self.queue().align = value,
+            0x040 => {
+                // QueuePFN (legacy only): program the selected
+                // queue from one contiguous block — the descriptor
+                // table at the block, the avail ring right after
+                // it, the used ring at the first 4096-byte
+                // boundary after the avail ring — and activate
+                // the queue. There is no QueueReady in legacy
+                // mode; this write is the activation.
+                if self.legacy {
+                    let shift = self.guest_page_shift;
+                    let q = self.queue();
+                    let base = (value as u64) << shift;
+                    let num = q.num;
+                    q.desc_addr = base;
+                    q.avail_addr = base + (num as u64) * 16;
+                    q.used_addr = base + legacy_used_offset(num) as u64;
+                    q.ready = true;
+                }
+            }
+            0x044 => {
+                // QueueReady (modern only): a legacy guest's
+                // write here is ignored — its queues activate
+                // through QueuePFN.
+                if !self.legacy {
+                    self.queue().ready = value != 0;
+                }
+            }
+            0x050 => {
+                // QueueNotify: the bus drains the queue after this
+                // write (see `SystemBus::write_u32_mmio`). Nothing
+                // to record here.
+            }
+            0x064 => self.interrupt_status &= !value,
+            0x070 => {
                 if value == 0 {
                     self.reset();
                 } else {
                     self.status = value;
                 }
             }
-            0x060 => {
+            0x080 => {
                 let q = self.queue();
                 q.desc_addr = (q.desc_addr & 0xffff_ffff_0000_0000) | value as u64;
             }
-            0x064 => {
+            0x084 => {
                 let q = self.queue();
                 q.desc_addr = (q.desc_addr & 0xffff_ffff) | ((value as u64) << 32);
             }
-            0x070 => {
+            0x090 => {
                 let q = self.queue();
                 q.avail_addr = (q.avail_addr & 0xffff_ffff_0000_0000) | value as u64;
             }
-            0x074 => {
+            0x094 => {
                 let q = self.queue();
                 q.avail_addr = (q.avail_addr & 0xffff_ffff) | ((value as u64) << 32);
             }
-            0x080 => {
+            0x0a0 => {
                 let q = self.queue();
                 q.used_addr = (q.used_addr & 0xffff_ffff_0000_0000) | value as u64;
             }
-            0x084 => {
+            0x0a4 => {
                 let q = self.queue();
                 q.used_addr = (q.used_addr & 0xffff_ffff) | ((value as u64) << 32);
             }
@@ -500,18 +662,52 @@ impl VirtioInputState {
         self.pending.push_back(ev);
     }
 
-    pub fn read_config(&self, offset: u64) -> u32 {
-        // virtio_input_config: select u8, subsel u8, size u8, reserved[5],
-        // then a union (bitmap / abs info / ids). We report a keyboard +
-        // absolute touch device: EV_KEY, EV_ABS, EV_SYN bits.
-        match offset {
-            0 => self.select as u32 | ((self.subsel as u32) << 8),
-            // Size byte at offset 2 of the second word is awkward in
-            // 32-bit reads; report the bitmap for select==1 (EV bits):
-            // EV_SYN(0), EV_KEY(1), EV_REL(2), EV_ABS(3).
-            4 if self.select == 1 => 0x0f,
-            _ => 0,
+    /// The payload for the current (select, subsel) pair: the
+    /// bytes at config offset 8. A keyboard only: name, device
+    /// IDs, EV_SYN + EV_KEY bitmaps. No REL/ABS bits — with ABS
+    /// bits the guest's classifier would call this a mouse and
+    /// route its key events to the compositor instead of the
+    /// shell. A pointer needs its own slot (a tablet device),
+    /// not a second capability on the keyboard.
+    fn payload(&self) -> Vec<u8> {
+        match (self.select, self.subsel) {
+            (0x01, 0) => b"rv64emu keyboard\0".to_vec(),
+            (0x03, 0) => {
+                // virtio_input_devids: bustype, vendor, product,
+                // version (u16 each).
+                let mut p = Vec::with_capacity(8);
+                p.extend_from_slice(&0x0006u16.to_le_bytes()); // BUS_VIRTUAL
+                p.extend_from_slice(&0x1af4u16.to_le_bytes()); // vendor
+                p.extend_from_slice(&0x0001u16.to_le_bytes()); // product
+                p.extend_from_slice(&0x0001u16.to_le_bytes()); // version
+                p
+            }
+            (0x11, 0) => vec![0x01],     // EV_SYN: SYN_REPORT
+            (0x11, 1) => vec![0xff; 96], // EV_KEY: codes 0..=0x2ff
+            _ => Vec::new(),
         }
+    }
+
+    pub fn read_config(&self, offset: u64) -> u32 {
+        // virtio_input_config: select u8, subsel u8, size u8,
+        // reserved[5], then the payload union at offset 8. The
+        // size byte is what the guest's `select_config` reads to
+        // learn how many payload bytes to copy.
+        let payload = self.payload();
+        let mut cfg = Vec::with_capacity(8 + payload.len());
+        cfg.push(self.select);
+        cfg.push(self.subsel);
+        cfg.push(payload.len() as u8);
+        cfg.extend_from_slice(&[0; 5]);
+        cfg.extend_from_slice(&payload);
+        let off = offset as usize;
+        if off >= cfg.len() {
+            return 0;
+        }
+        let mut word = [0u8; 4];
+        let n = (cfg.len() - off).min(4);
+        word[..n].copy_from_slice(&cfg[off..off + n]);
+        u32::from_le_bytes(word)
     }
 
     pub fn write_config(&mut self, offset: u64, value: u32) {
@@ -621,7 +817,19 @@ pub fn process_blk_queue(ram: &mut [u8], mmio: &mut VirtioMmio) {
                             dst[0] = if ok { 0 } else { 1 };
                         }
                     }
-                    total_len = chain.iter().map(|(_, l, _)| *l).sum();
+                    // The used length is the bytes the device *wrote*
+                    // into the chain (spec §2.6.8): the
+                    // device-writable descriptors only (the data
+                    // buffer on a read, plus the status byte) — not
+                    // the readable request header. The guest checks
+                    // `elem.len == buf_len + 1` on reads and `== 1`
+                    // on writes/flush, so summing the whole chain
+                    // made every request fail DeviceStatus.
+                    total_len = chain
+                        .iter()
+                        .filter(|(_, _, w)| *w)
+                        .map(|(_, l, _)| *l)
+                        .sum();
                 }
             }
         }
@@ -743,23 +951,26 @@ fn handle_gpu_cmd(
     };
     match cmd {
         VIRTIO_GPU_CMD_GET_DISPLAY_INFO => {
-            // Response: header (24) + 1 display (struct virtio_gpu_display_one:
-            // rect x,y,w,h (16) + enabled u32 + flags u32 = 24) = 48 bytes.
+            // Response (spec §5.7.6): header (24) + num_scanouts
+            // u32 + flags u32 + 16 display entries of 24 bytes
+            // (rect x,y,w,h + enabled + flags) = 416 bytes.
+            // Entry 0 is the scanout; entries 1..16 are disabled
+            // zeros. (The old code wrote one 48-byte entry at the
+            // wrong offsets — the guest reads entry 0 at offset
+            // 32 and requires all 416 used bytes.)
             if let Some((addr, len, _)) = resp {
-                if len as usize >= 48 {
-                    if let Some(dst) = ram_slice_mut(ram, addr, 48) {
-                        dst[0..4].copy_from_slice(&VIRTIO_GPU_RESP_OK_DISPLAY_INFO.to_le_bytes());
-                        for b in dst.iter_mut().take(24).skip(4) {
+                if len as usize >= 416 {
+                    if let Some(dst) = ram_slice_mut(ram, addr, 416) {
+                        for b in dst.iter_mut() {
                             *b = 0;
                         }
-                        // rect: x=0, y=0, w, h
-                        dst[24..28].copy_from_slice(&0u32.to_le_bytes());
-                        dst[28..32].copy_from_slice(&0u32.to_le_bytes());
-                        dst[32..36].copy_from_slice(&gpu.scanout_width.to_le_bytes());
-                        dst[36..40].copy_from_slice(&gpu.scanout_height.to_le_bytes());
-                        dst[40..44].copy_from_slice(&1u32.to_le_bytes()); // enabled
-                        dst[44..48].copy_from_slice(&0u32.to_le_bytes());
-                        return 48;
+                        dst[0..4].copy_from_slice(&VIRTIO_GPU_RESP_OK_DISPLAY_INFO.to_le_bytes());
+                        dst[24..28].copy_from_slice(&1u32.to_le_bytes()); // num_scanouts
+                                                                          // Entry 0 at 32: rect x=0, y=0, w, h; enabled.
+                        dst[40..44].copy_from_slice(&gpu.scanout_width.to_le_bytes());
+                        dst[44..48].copy_from_slice(&gpu.scanout_height.to_le_bytes());
+                        dst[48..52].copy_from_slice(&1u32.to_le_bytes()); // enabled
+                        return 416;
                     }
                 }
             }
@@ -978,6 +1189,9 @@ mod tests {
         /// Next avail-ring index to publish (each submitted command
         /// must use a fresh index, or the device sees nothing new).
         avail_next: u16,
+        desc_base: u64,
+        avail_base: u64,
+        used_base: u64,
     }
 
     impl QueueHarness {
@@ -993,7 +1207,27 @@ mod tests {
                 ram: vec![0; 0x10000],
                 mmio,
                 avail_next: 0,
+                desc_base: crate::RAM_BASE + 0x1000,
+                avail_base: crate::RAM_BASE + 0x2000,
+                used_base: crate::RAM_BASE + 0x3000,
             }
+        }
+
+        /// Program queue 0 the legacy way (QueueSel/QueueNum/
+        /// QueueAlign/GuestPageSize/QueuePFN), as RustOS's
+        /// `setup_queue_legacy` does. The block is RAM+0x4000; the
+        /// harness's ring offsets follow the derived addresses.
+        fn legacy_setup(&mut self, num: u16) {
+            let block = crate::RAM_BASE + 0x4000;
+            self.mmio.write(0x030, 0);
+            self.mmio.write(0x038, num as u32);
+            self.mmio.write(0x03c, 4096);
+            self.mmio.write(0x028, 4096);
+            self.mmio.write(0x040, (block >> 12) as u32);
+            assert!(self.mmio.queues[0].ready);
+            self.desc_base = block;
+            self.avail_base = block + (num as u64) * 16;
+            self.used_base = block + legacy_used_offset(num) as u64;
         }
 
         fn off(pa: u64) -> usize {
@@ -1008,7 +1242,7 @@ mod tests {
         }
 
         fn set_desc(&mut self, idx: u16, addr: u64, len: u32, flags: u16, next: u16) {
-            let off = Self::off(crate::RAM_BASE + 0x1000) + idx as usize * 16;
+            let off = Self::off(self.desc_base) + idx as usize * 16;
             self.ram[off..off + 8].copy_from_slice(&addr.to_le_bytes());
             self.ram[off + 8..off + 12].copy_from_slice(&len.to_le_bytes());
             self.ram[off + 12..off + 14].copy_from_slice(&flags.to_le_bytes());
@@ -1017,14 +1251,14 @@ mod tests {
 
         fn set_avail(&mut self, idx: u16, head: u16) {
             // avail ring: flags u16, idx u16, ring[] u16.
-            let off = Self::off(crate::RAM_BASE + 0x2000);
+            let off = Self::off(self.avail_base);
             self.ram[off + 2..off + 4].copy_from_slice(&(idx + 1).to_le_bytes());
             self.ram[off + 4 + (idx as usize % 256) * 2..off + 6 + (idx as usize % 256) * 2]
                 .copy_from_slice(&head.to_le_bytes());
         }
 
         fn used_entry(&self, slot: usize) -> (u32, u32) {
-            let off = Self::off(crate::RAM_BASE + 0x3000) + 4 + slot * 8;
+            let off = Self::off(self.used_base) + 4 + slot * 8;
             (
                 u32::from_le_bytes(self.ram[off..off + 4].try_into().unwrap()),
                 u32::from_le_bytes(self.ram[off + 4..off + 8].try_into().unwrap()),
@@ -1032,7 +1266,7 @@ mod tests {
         }
 
         fn used_idx(&self) -> u16 {
-            let off = Self::off(crate::RAM_BASE + 0x3000);
+            let off = Self::off(self.used_base);
             u16::from_le_bytes([self.ram[off + 2], self.ram[off + 3]])
         }
     }
@@ -1041,25 +1275,90 @@ mod tests {
 
     #[test]
     fn transport_registers_identify_the_device() {
+        // Legacy is the default: version 1, like QEMU on Joel's box.
         let mut blk = VirtioMmio::new(VirtioDeviceKind::Block);
         assert_eq!(blk.read(0x000), VIRTIO_MAGIC);
-        assert_eq!(blk.read(0x004), VIRTIO_VERSION);
+        assert_eq!(blk.read(0x004), VIRTIO_VERSION_LEGACY);
         assert_eq!(blk.read(0x008), 2);
         let mut gpu = VirtioMmio::new(VirtioDeviceKind::Gpu);
         assert_eq!(gpu.read(0x008), 16);
         let mut input = VirtioMmio::new(VirtioDeviceKind::Input);
         assert_eq!(input.read(0x008), 18);
-        // QueueNumMax / QueueReady round-trip through QueueSel.
+        // QueueNumMax is the device's max, not the programmed size.
         blk.write(0x030, 0);
         blk.write(0x038, 128);
-        assert_eq!(blk.read(0x034), 128);
-        blk.write(0x03c, 1);
-        assert_eq!(blk.read(0x03c), 1);
-        // Status write of 0 resets the device.
-        blk.write(0x04c, 0xf);
+        assert_eq!(blk.read(0x038), 128);
+        assert_eq!(blk.read(0x034), VIRTIO_QUEUE_NUM_MAX as u32);
+        // QueueAlign round-trips; QueueReady is meaningless in
+        // legacy mode (queues activate through QueuePFN).
+        blk.write(0x03c, 4096);
+        assert_eq!(blk.read(0x03c), 4096);
+        assert_eq!(blk.read(0x044), 0);
+        // Status lives at 0x070 now; write of 0 resets the device.
+        blk.write(0x070, 0xf);
         assert_eq!(blk.status, 0xf);
-        blk.write(0x04c, 0);
+        blk.write(0x070, 0);
         assert_eq!(blk.status, 0);
+        // A reset restores the legacy defaults (page shift included).
+        assert_eq!(blk.guest_page_shift, 0);
+        assert_eq!(blk.guest_page_size, 0);
+        // Modern mode: version 2, VERSION_1 offered in the high bank.
+        let mut modern = VirtioMmio::new_modern(VirtioDeviceKind::Block);
+        assert_eq!(modern.read(0x004), VIRTIO_VERSION_MODERN);
+        modern.write(0x014, 1);
+        assert_eq!(modern.read(0x010), 1); // VERSION_1 is bit 32
+        modern.write(0x014, 0);
+        assert_eq!(modern.read(0x010), 1 << 9); // FLUSH is bit 9
+                                                // QueueReady round-trips in modern mode.
+        modern.write(0x030, 0);
+        modern.write(0x044, 1);
+        assert_eq!(modern.read(0x044), 1);
+        // Legacy blk offers FLUSH but not VERSION_1.
+        let mut legacy_blk = VirtioMmio::new(VirtioDeviceKind::Block);
+        legacy_blk.write(0x014, 1);
+        assert_eq!(legacy_blk.read(0x010), 0);
+        legacy_blk.write(0x014, 0);
+        assert_eq!(legacy_blk.read(0x010), 1 << 9);
+    }
+
+    #[test]
+    fn legacy_used_offset_matches_the_driver() {
+        // Same formula as RustOS's legacy_used_offset: the device
+        // and the driver must derive the same used-ring address
+        // from the block's PFN.
+        assert_eq!(legacy_used_offset(16), 4096);
+        assert_eq!(legacy_used_offset(64), 4096);
+        assert_eq!(legacy_used_offset(8), 4096);
+        assert_eq!(legacy_used_offset(256), 8192);
+    }
+
+    #[test]
+    fn legacy_queue_pfn_programs_desc_avail_used() {
+        let mut blk = VirtioMmio::new(VirtioDeviceKind::Block);
+        // RustOS's setup_queue_legacy(0, 16, block): QueueSel,
+        // QueueNum, QueueAlign, GuestPageSize, QueuePFN.
+        blk.write(0x030, 0);
+        blk.write(0x038, 16);
+        blk.write(0x03c, 4096);
+        assert_eq!(blk.read(0x028), 0); // not yet written
+        blk.write(0x028, 4096);
+        assert_eq!(blk.read(0x028), 4096);
+        assert_eq!(blk.guest_page_shift, 12);
+        let block = crate::RAM_BASE + 0x4000;
+        blk.write(0x040, (block >> 12) as u32);
+        let q = &blk.queues[0];
+        assert!(q.ready);
+        assert_eq!(q.desc_addr, block);
+        assert_eq!(q.avail_addr, block + 16 * 16);
+        assert_eq!(q.used_addr, block + 4096);
+        // Without the GuestPageSize write the PFN is used raw
+        // (QEMU's behaviour when the driver skips it — boot19's
+        // timeouts: the queue lands at the raw PFN).
+        let mut blk2 = VirtioMmio::new(VirtioDeviceKind::Block);
+        blk2.write(0x030, 0);
+        blk2.write(0x038, 16);
+        blk2.write(0x040, (block >> 12) as u32);
+        assert_eq!(blk2.queues[0].desc_addr, block >> 12);
     }
 
     #[test]
@@ -1090,7 +1389,11 @@ mod tests {
                 .iter()
                 .all(|&b| b == 0xaa)
         );
-        assert_eq!(h.used_entry(0), (0, 16 + 512 + 1));
+        // Used length is the bytes the device *wrote* (spec §2.6.8):
+        // the data buffer plus the status byte — not the readable
+        // request header (the old code summed the whole chain,
+        // 16 + 512 + 1, and the guest rejected every request).
+        assert_eq!(h.used_entry(0), (0, 512 + 1));
         assert_eq!(h.used_idx(), 1);
         assert_eq!(h.mmio.interrupt_status & 1, 1);
 
@@ -1119,6 +1422,8 @@ mod tests {
         let disk = &h.mmio.blk.as_ref().unwrap().disk;
         assert_eq!(disk[512], 0);
         assert_eq!(disk[512 + 511], 255);
+        // A write: the device wrote only the status byte.
+        assert_eq!(h.used_entry(1), (3, 1));
         assert_eq!(h.used_idx(), 2);
     }
 
@@ -1268,9 +1573,10 @@ mod tests {
     #[test]
     fn gpu_display_info_and_3d_rejected() {
         let mut h = QueueHarness::new(VirtioDeviceKind::Gpu);
-        // GET_DISPLAY_INFO: 48-byte response.
+        // GET_DISPLAY_INFO: 416-byte response (spec §5.7.6:
+        // header + num_scanouts + flags + 16 entries of 24).
         let req = gpu_hdr(VIRTIO_GPU_CMD_GET_DISPLAY_INFO).to_vec();
-        let resp = gpu_cmd(&mut h, &req, 48);
+        let resp = gpu_cmd(&mut h, &req, 416);
         process_gpu_queue(&mut h.ram, &mut h.mmio);
         let rtype = u32::from_le_bytes(
             h.ram[QueueHarness::off(resp)..QueueHarness::off(resp) + 4]
@@ -1280,7 +1586,16 @@ mod tests {
         assert_eq!(rtype, VIRTIO_GPU_RESP_OK_DISPLAY_INFO);
         assert_eq!(
             u32::from_le_bytes(
-                h.ram[QueueHarness::off(resp) + 32..QueueHarness::off(resp) + 36]
+                h.ram[QueueHarness::off(resp) + 24..QueueHarness::off(resp) + 28]
+                    .try_into()
+                    .unwrap()
+            ),
+            1 // num_scanouts
+        );
+        // Entry 0 at offset 32: rect x, y, w, h, enabled, flags.
+        assert_eq!(
+            u32::from_le_bytes(
+                h.ram[QueueHarness::off(resp) + 40..QueueHarness::off(resp) + 44]
                     .try_into()
                     .unwrap()
             ),
@@ -1288,13 +1603,22 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(
-                h.ram[QueueHarness::off(resp) + 36..QueueHarness::off(resp) + 40]
+                h.ram[QueueHarness::off(resp) + 44..QueueHarness::off(resp) + 48]
                     .try_into()
                     .unwrap()
             ),
             768
         );
-        // An unknown / 3D command returns ERR_UNSPEC.
+        assert_eq!(
+            u32::from_le_bytes(
+                h.ram[QueueHarness::off(resp) + 48..QueueHarness::off(resp) + 52]
+                    .try_into()
+                    .unwrap()
+            ),
+            1 // enabled
+        );
+        assert_eq!(h.used_entry(0).1, 416); // used length is the full response
+                                            // An unknown / 3D command returns ERR_UNSPEC.
         let req = gpu_hdr(0x200).to_vec(); // VIRTIO_GPU_CMD_CTX_CREATE
         let resp = gpu_cmd(&mut h, &req, 24);
         process_gpu_queue(&mut h.ram, &mut h.mmio);
@@ -1337,5 +1661,126 @@ mod tests {
         assert_eq!(u16::from_le_bytes([ev1[2], ev1[3]]), 330); // BTN_TOUCH
         assert_eq!(h.used_idx(), 2);
         assert!(h.mmio.input.as_ref().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn blk_disk_survives_a_device_reset() {
+        // The guest's init reset (Status = 0) is the first step of
+        // every driver's bring-up: it must clear negotiated state
+        // without unmounting the disk. Before this fix the reset
+        // recreated the block state empty, so the capacity read
+        // back 0 and every read failed OutOfRange.
+        let mut blk = VirtioMmio::new(VirtioDeviceKind::Block);
+        blk.blk.as_mut().unwrap().set_disk(vec![0xaa; 512 * 4]);
+        assert_eq!(blk.blk.as_ref().unwrap().capacity_sectors, 4);
+        blk.write(0x070, 0); // Status = 0: reset
+        assert_eq!(blk.status, 0);
+        assert_eq!(blk.blk.as_ref().unwrap().capacity_sectors, 4);
+        assert_eq!(blk.blk.as_ref().unwrap().disk.len(), 512 * 4);
+        assert!(blk.blk.as_ref().unwrap().disk.iter().all(|&b| b == 0xaa));
+    }
+
+    #[test]
+    fn blk_read_round_trip_through_legacy_queue_setup() {
+        // The same READ as blk_read_and_write_round_trip, but the
+        // queue is programmed the legacy way (QueuePFN), as
+        // RustOS's setup_queue_legacy does. Buffers live at
+        // 0x8000+ so they cannot overlap the queue block at 0x4000.
+        let mut h = QueueHarness::new(VirtioDeviceKind::Block);
+        h.mmio.blk.as_mut().unwrap().set_disk(vec![0xaa; 512 * 4]);
+        h.legacy_setup(16);
+        let hdr = crate::RAM_BASE + 0x8000;
+        let data = hdr + 0x100;
+        let status = hdr + 0x300;
+        h.ram[QueueHarness::off(hdr)..QueueHarness::off(hdr) + 16].copy_from_slice(&{
+            let mut b = [0u8; 16];
+            b[0..4].copy_from_slice(&0u32.to_le_bytes());
+            b[8..16].copy_from_slice(&2u64.to_le_bytes());
+            b
+        });
+        h.set_desc(0, hdr, 16, VIRTQ_DESC_F_NEXT, 1);
+        h.set_desc(1, data, 512, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT, 2);
+        h.set_desc(2, status, 1, VIRTQ_DESC_F_WRITE, 0);
+        h.submit(0);
+        process_blk_queue(&mut h.ram, &mut h.mmio);
+        assert_eq!(h.ram[QueueHarness::off(status)], 0); // status OK
+        assert!(
+            h.ram[QueueHarness::off(data)..QueueHarness::off(data) + 512]
+                .iter()
+                .all(|&b| b == 0xaa)
+        );
+        // Used length is the bytes the device wrote (data + status),
+        // not the whole chain including the readable header.
+        assert_eq!(h.used_entry(0), (0, 512 + 1));
+        assert_eq!(h.used_idx(), 1);
+        assert_eq!(h.mmio.interrupt_status & 1, 1);
+    }
+
+    #[test]
+    fn blk_read_round_trip_through_modern_queue_setup() {
+        // The same READ, programmed the modern way through the
+        // registers (Desc/Avail/Used + QueueReady at the new
+        // offsets), pinning the modern register map too.
+        let mut h = QueueHarness::new(VirtioDeviceKind::Block);
+        h.mmio = VirtioMmio::new_modern(VirtioDeviceKind::Block);
+        h.mmio.blk.as_mut().unwrap().set_disk(vec![0xaa; 512 * 4]);
+        h.mmio.write(0x030, 0);
+        h.mmio.write(0x038, 16);
+        h.mmio.write(0x080, (crate::RAM_BASE + 0x1000) as u32);
+        h.mmio.write(0x084, 0);
+        h.mmio.write(0x090, (crate::RAM_BASE + 0x2000) as u32);
+        h.mmio.write(0x094, 0);
+        h.mmio.write(0x0a0, (crate::RAM_BASE + 0x3000) as u32);
+        h.mmio.write(0x0a4, 0);
+        h.mmio.write(0x044, 1);
+        assert!(h.mmio.queues[0].ready);
+        let hdr = BUF;
+        let data = BUF + 0x100;
+        let status = BUF + 0x300;
+        h.ram[QueueHarness::off(hdr)..QueueHarness::off(hdr) + 16].copy_from_slice(&{
+            let mut b = [0u8; 16];
+            b[0..4].copy_from_slice(&0u32.to_le_bytes());
+            b[8..16].copy_from_slice(&2u64.to_le_bytes());
+            b
+        });
+        h.set_desc(0, hdr, 16, VIRTQ_DESC_F_NEXT, 1);
+        h.set_desc(1, data, 512, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT, 2);
+        h.set_desc(2, status, 1, VIRTQ_DESC_F_WRITE, 0);
+        h.submit(0);
+        process_blk_queue(&mut h.ram, &mut h.mmio);
+        assert_eq!(h.ram[QueueHarness::off(status)], 0);
+        assert!(
+            h.ram[QueueHarness::off(data)..QueueHarness::off(data) + 512]
+                .iter()
+                .all(|&b| b == 0xaa)
+        );
+        assert_eq!(h.used_idx(), 1);
+    }
+
+    #[test]
+    fn input_config_reports_a_keyboard() {
+        let mut input = VirtioMmio::new(VirtioDeviceKind::Input);
+        // ID_NAME: size 17, payload "rv64emu keyboard\0".
+        input.write(0x100, 0x01);
+        assert_eq!(input.read(0x100) & 0xff, 0x01);
+        assert_eq!((input.read(0x100) >> 16) & 0xff, 17);
+        assert_eq!(&input.read(0x108).to_le_bytes(), b"rv64");
+        assert_eq!(&input.read(0x10c).to_le_bytes(), b"emu ");
+        // EV_KEY bitmap: 96 bytes, every key code advertised.
+        input.write(0x100, 0x11 | (1 << 8));
+        assert_eq!((input.read(0x100) >> 16) & 0xff, 96);
+        assert_eq!(input.read(0x108), 0xffff_ffff);
+        assert_eq!(input.read(0x108 + 92), 0xffff_ffff);
+        // EV_SYN bitmap: one byte, bit 0 (SYN_REPORT).
+        input.write(0x100, 0x11);
+        assert_eq!((input.read(0x100) >> 16) & 0xff, 1);
+        assert_eq!(input.read(0x108) & 0xff, 0x01);
+        // EV_ABS: nothing — a keyboard has no absolute axes, so
+        // the guest classifies this as a keyboard, not a mouse.
+        input.write(0x100, 0x11 | (3 << 8));
+        assert_eq!((input.read(0x100) >> 16) & 0xff, 0);
+        // Unknown selection: size 0.
+        input.write(0x100, 0x42);
+        assert_eq!((input.read(0x100) >> 16) & 0xff, 0);
     }
 }

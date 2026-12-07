@@ -195,7 +195,12 @@ impl SystemBus {
         if let Some(slot) = self.virtio_slot(addr) {
             if slot < self.virtio.len() {
                 let off = (addr - VIRTIO_BASE) % VIRTIO_SLOT_SIZE;
-                let is_notify = off == 0x40;
+                // QueueNotify is 0x050 (the old code watched 0x040,
+                // which is QueuePFN in the legacy layout — a legacy
+                // guest programming its queues would have spuriously
+                // drained them, and a modern guest's notify never
+                // fired at all).
+                let is_notify = off == 0x050;
                 self.virtio[slot].write(off, value);
                 if is_notify {
                     self.process_virtio(slot);
@@ -500,9 +505,10 @@ mod tests {
     #[test]
     fn plic_claim_through_the_bus() {
         let mut b = bus();
-        // Priority 1 for IRQ 10, enable it in the S context.
+        // Priority 1 for IRQ 10, enable it in the S context
+        // (0x2080 = 0x2000 + 0x80*1, the real PLIC layout).
         assert_eq!(b.write_u32(PLIC_BASE + 10 * 4, 1), Ok(()));
-        assert_eq!(b.write_u32(PLIC_BASE + 0x2004, 1 << 10), Ok(()));
+        assert_eq!(b.write_u32(PLIC_BASE + 0x2080, 1 << 10), Ok(()));
         b.push_input(b'x');
         assert_eq!(b.read_u32(PLIC_BASE + 0x201004), Ok(10));
         // Claimed: pending cleared, next claim is 0.
@@ -526,6 +532,52 @@ mod tests {
         assert_eq!(b.read_u32(VIRTIO_BASE + 0x1000 + 0x008), Ok(16)); // gpu id
         assert_eq!(b.read_u32(VIRTIO_BASE + 0x2000 + 0x008), Ok(18)); // input id
         assert_eq!(b.read_u32(VIRTIO_BASE + 0x3000 + 0x008), Ok(0)); // unused
+    }
+
+    #[test]
+    fn virtio_notify_at_0x050_drains_a_legacy_blk_queue() {
+        // End-to-end through the bus's MMIO path: program queue 0
+        // the legacy way (QueuePFN), publish a READ, notify at
+        // 0x050, and the queue drains synchronously.
+        let mut b = bus();
+        b.load_disk(vec![0x5a; 512 * 4]);
+        let w = |b: &mut SystemBus, off: u64, v: u32| {
+            assert_eq!(b.write_u32(VIRTIO_BASE + off, v), Ok(()));
+        };
+        w(&mut b, 0x030, 0); // QueueSel
+        w(&mut b, 0x038, 16); // QueueNum
+        w(&mut b, 0x03c, 4096); // QueueAlign
+        w(&mut b, 0x028, 4096); // GuestPageSize
+        w(&mut b, 0x040, ((RAM_BASE + 0x4000) >> 12) as u32); // QueuePFN
+                                                              // Request: header (desc 0) + data (desc 1, writable) +
+                                                              // status (desc 2, writable), READ sector 1. Buffers at
+                                                              // 0x8000+ so they cannot overlap the queue block at 0x4000.
+        let hdr = RAM_BASE + 0x8000;
+        let data = hdr + 0x100;
+        let status = hdr + 0x300;
+        let mut req = [0u8; 16];
+        req[8..16].copy_from_slice(&1u64.to_le_bytes()); // sector 1
+        assert!(b.write_ram(hdr, &req));
+        let desc = |addr: u64, len: u32, flags: u16, next: u16| -> [u8; 16] {
+            let mut d = [0u8; 16];
+            d[0..8].copy_from_slice(&addr.to_le_bytes());
+            d[8..12].copy_from_slice(&len.to_le_bytes());
+            d[12..14].copy_from_slice(&flags.to_le_bytes());
+            d[14..16].copy_from_slice(&next.to_le_bytes());
+            d
+        };
+        assert!(b.write_ram(RAM_BASE + 0x4000, &desc(hdr, 16, 1, 1)));
+        assert!(b.write_ram(RAM_BASE + 0x4010, &desc(data, 512, 3, 2)));
+        assert!(b.write_ram(RAM_BASE + 0x4020, &desc(status, 1, 2, 0)));
+        // avail ring at 0x4100: flags 0, idx 1, ring[0] = 0.
+        assert_eq!(b.write_u16(RAM_BASE + 0x4102, 1), Ok(()));
+        assert_eq!(b.write_u16(RAM_BASE + 0x4104, 0), Ok(()));
+        // Notify: queue 0 has a new available entry.
+        w(&mut b, 0x050, 0);
+        // The request completed: status 0, data filled, used idx 1.
+        assert_eq!(b.read_u8(status), Ok(0));
+        assert_eq!(b.read_u8(data), Ok(0x5a));
+        assert_eq!(b.read_u16(RAM_BASE + 0x5002), Ok(1));
     }
 
     #[test]
