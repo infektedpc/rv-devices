@@ -135,6 +135,22 @@ impl DtbBuilder {
 /// * `bootargs` — kernel command line.
 /// * `initrd` — (start, end) physical addresses of the initrd, if any.
 pub fn build_dtb(ram_size: u64, bootargs: &str, initrd: Option<(u64, u64)>) -> Vec<u8> {
+    build_dtb_multi(ram_size, bootargs, initrd, 1)
+}
+
+/// Build a DTB for `harts` harts: the `cpus` node lists one
+/// `cpu@i` per hart (each with its own interrupt-controller child,
+/// phandle `1 + i`), and the CLINT/PLIC `interrupts-extended`
+/// properties name every hart's controller, as a real `virt` DTB
+/// does. The rest of the tree (memory, uart, virtio slots, soc)
+/// is identical to [`build_dtb`].
+pub fn build_dtb_multi(
+    ram_size: u64,
+    bootargs: &str,
+    initrd: Option<(u64, u64)>,
+    harts: usize,
+) -> Vec<u8> {
+    let harts = harts.max(1);
     let mut b = DtbBuilder::new();
     b.begin_node("");
     b.prop_u32("#address-cells", &[2]);
@@ -159,20 +175,22 @@ pub fn build_dtb(ram_size: u64, bootargs: &str, initrd: Option<(u64, u64)>) -> V
     b.prop_u32("#address-cells", &[1]);
     b.prop_u32("#size-cells", &[0]);
     b.prop_u32("timebase-frequency", &[10_000_000]);
-    b.begin_node("cpu@0");
-    b.prop_str("device_type", "cpu");
-    b.prop_str("compatible", "riscv");
-    b.prop_str("riscv,isa", "rv64imafdc");
-    b.prop_str("mmu-type", "riscv,sv39");
-    b.prop_u32("reg", &[0]);
-    b.prop_str("status", "okay");
-    b.begin_node("interrupt-controller");
-    b.prop_u32("#interrupt-cells", &[1]);
-    b.prop_empty("interrupt-controller");
-    b.prop_str("compatible", "riscv,cpu-intc");
-    b.prop_u32("phandle", &[1]);
-    b.end_node();
-    b.end_node();
+    for hart in 0..harts {
+        b.begin_node(&format!("cpu@{hart}"));
+        b.prop_str("device_type", "cpu");
+        b.prop_str("compatible", "riscv");
+        b.prop_str("riscv,isa", "rv64imafdc");
+        b.prop_str("mmu-type", "riscv,sv39");
+        b.prop_u32("reg", &[hart as u32]);
+        b.prop_str("status", "okay");
+        b.begin_node("interrupt-controller");
+        b.prop_u32("#interrupt-cells", &[1]);
+        b.prop_empty("interrupt-controller");
+        b.prop_str("compatible", "riscv,cpu-intc");
+        b.prop_u32("phandle", &[1 + hart as u32]);
+        b.end_node();
+        b.end_node();
+    }
     b.end_node();
     // soc
     b.begin_node("soc");
@@ -209,13 +227,20 @@ pub fn build_dtb(ram_size: u64, bootargs: &str, initrd: Option<(u64, u64)>) -> V
     b.prop_u32("interrupts", &[3]);
     b.prop_u32("interrupt-parent", &[2]);
     b.end_node();
-    // clint
+    // clint: one (phandle, irq) pair per hart for MSI (3) and MTI (7).
     b.begin_node("clint@2000000");
     b.prop_str("compatible", "riscv,clint0");
     b.prop_u64("reg", &[0x200_0000, 0x10000]);
-    b.prop_u32("interrupts-extended", &[1, 3, 1, 7]);
+    let mut clint_ext = Vec::with_capacity(harts * 4);
+    for hart in 0..harts {
+        clint_ext.push(1 + hart as u32);
+        clint_ext.push(3);
+        clint_ext.push(1 + hart as u32);
+        clint_ext.push(7);
+    }
+    b.prop_u32("interrupts-extended", &clint_ext);
     b.end_node();
-    // plic
+    // plic: one (phandle, irq) pair per hart for MEI (11) and SEI (9).
     b.begin_node("interrupt-controller@c000000");
     b.prop_str("compatible", "riscv,plic0");
     b.prop_u64("reg", &[0xc00_0000, 0x4000000]);
@@ -223,8 +248,64 @@ pub fn build_dtb(ram_size: u64, bootargs: &str, initrd: Option<(u64, u64)>) -> V
     b.prop_empty("interrupt-controller");
     b.prop_u32("phandle", &[2]);
     b.prop_u32("riscv,ndev", &[31]);
+    let mut plic_ext = Vec::with_capacity(harts * 4);
+    for hart in 0..harts {
+        plic_ext.push(1 + hart as u32);
+        plic_ext.push(11);
+        plic_ext.push(1 + hart as u32);
+        plic_ext.push(9);
+    }
+    b.prop_u32("interrupts-extended", &plic_ext);
     b.end_node();
     b.end_node(); // soc
     b.end_node(); // root
     b.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Count occurrences of a byte pattern in the DTB blob (node
+    /// names and property names appear as plain strings).
+    fn count(dtb: &[u8], pat: &[u8]) -> usize {
+        dtb.windows(pat.len()).filter(|w| *w == pat).count()
+    }
+
+    #[test]
+    fn dtb_multi_lists_n_harts() {
+        let dtb = build_dtb_multi(128 * 1024 * 1024, "console=ttyS0", None, 4);
+        let magic = u32::from_be_bytes(dtb[0..4].try_into().unwrap());
+        assert_eq!(magic, 0xd00dfeed);
+        // One cpu@i node per hart, each with its own phandle'd
+        // interrupt-controller child (phandle is a property value,
+        // not a string — the node names are the check here).
+        for h in 0..4 {
+            assert_eq!(count(&dtb, format!("cpu@{h}\0").as_bytes()), 1);
+        }
+        assert_eq!(count(&dtb, b"cpu@4\0"), 0);
+        // CLINT interrupts-extended: 4 harts x (phandle, 3),
+        // (phandle, 7) = 8 cells; the property value is 8 u32s
+        // = 32 bytes. PLIC: same shape with (phandle, 11),
+        // (phandle, 9). The property NAME appears once in the
+        // strings block (the builder dedups property names).
+        assert_eq!(count(&dtb, b"interrupts-extended\0"), 1);
+        // The interrupt-controller children: one per cpu node.
+        // The string appears 4x as node names plus 1x as the
+        // (deduped) empty property name in the cpu children and
+        // the plic node.
+        assert_eq!(count(&dtb, b"interrupt-controller\0"), 5);
+    }
+
+    #[test]
+    fn dtb_single_hart_is_unchanged() {
+        let dtb = build_dtb(128 * 1024 * 1024, "console=ttyS0", None);
+        assert_eq!(count(&dtb, b"cpu@0\0"), 1);
+        assert_eq!(count(&dtb, b"cpu@1\0"), 0);
+        // Identical bytes to build_dtb_multi(..., 1).
+        assert_eq!(
+            dtb,
+            build_dtb_multi(128 * 1024 * 1024, "console=ttyS0", None, 1)
+        );
+    }
 }

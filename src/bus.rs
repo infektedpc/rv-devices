@@ -18,6 +18,9 @@
 //! unmapped address faults with an access fault (load/store/fetch
 //! kind by access), never reads as 0.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use rv_core::{MemoryBus, Trap, TrapKind};
 
 use crate::clint::Clint;
@@ -38,6 +41,15 @@ const PLIC_END: u64 = PLIC_BASE + 0x3ff_ffff;
 const FB_REG_END: u64 = FB_BASE + 0x13;
 const VIRTIO_END: u64 = VIRTIO_BASE + 4 * VIRTIO_SLOT_SIZE - 1;
 
+/// A hart's SBI HSM state: whether the system runner steps it.
+/// Hart 0 starts `Started`; secondaries start `Stopped` and are
+/// started by an SBI HSM `hart_start` call (see [`crate::sbi`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HartState {
+    Started,
+    Stopped,
+}
+
 pub struct SystemBus {
     pub ram: Vec<u8>,
     pub ram_size: u64,
@@ -47,16 +59,36 @@ pub struct SystemBus {
     pub fb: Framebuffer,
     /// Virtio-MMIO slots: 0 = blk, 1 = gpu, 2 = input, 3 = unused.
     pub virtio: Vec<VirtioMmio>,
+    /// LR/SC reservations, one per hart at most: (hart, address).
+    /// A store to a reserved address drops every entry naming it
+    /// (see [`SystemBus::invalidate_reservations`]).
+    pub reservations: Vec<(usize, u64)>,
+    /// SBI HSM state per hart, by hart id.
+    pub hart_states: Vec<HartState>,
+    /// Pending SBI HSM `hart_start` requests, by hart id:
+    /// (start address, opaque). The system runner applies them
+    /// before stepping the hart (it owns the CPUs; the SBI handler
+    /// only sees the calling hart).
+    pub hart_start_reqs: Vec<Option<(u64, u64)>>,
 }
 
 impl SystemBus {
     pub fn new(ram_size: u64) -> Self {
+        Self::with_harts(ram_size, 1)
+    }
+
+    /// A bus for `harts` harts: per-hart CLINT/PLIC state, hart 0
+    /// started and the rest stopped (SBI HSM starts them).
+    pub fn with_harts(ram_size: u64, harts: usize) -> Self {
+        let harts = harts.max(1);
+        let mut hart_states = vec![HartState::Stopped; harts];
+        hart_states[0] = HartState::Started;
         Self {
             ram: vec![0; ram_size as usize],
             ram_size,
             uart: Uart::new(),
-            clint: Clint::new(),
-            plic: Plic::new(),
+            clint: Clint::with_harts(harts),
+            plic: Plic::with_harts(harts),
             fb: Framebuffer::new(),
             virtio: vec![
                 VirtioMmio::new(VirtioDeviceKind::Block),
@@ -64,7 +96,41 @@ impl SystemBus {
                 VirtioMmio::new(VirtioDeviceKind::Input),
                 VirtioMmio::new(VirtioDeviceKind::Unused),
             ],
+            reservations: Vec::new(),
+            hart_states,
+            hart_start_reqs: vec![None; harts],
         }
+    }
+
+    /// Number of harts this bus models.
+    pub fn hart_count(&self) -> usize {
+        self.hart_states.len()
+    }
+
+    /// Register `hart`'s LR/SC reservation at `addr` (replacing
+    /// any older one it held — a hart holds at most one).
+    pub fn register_reservation(&mut self, hart: usize, addr: u64) {
+        self.reservations.retain(|&(h, _)| h != hart);
+        self.reservations.push((hart, addr));
+    }
+
+    /// Drop `hart`'s reservation, if any.
+    pub fn clear_reservation(&mut self, hart: usize) {
+        self.reservations.retain(|&(h, _)| h != hart);
+    }
+
+    /// Is `hart`'s reservation at `addr` still valid?
+    pub fn reservation_valid(&self, hart: usize, addr: u64) -> bool {
+        self.reservations
+            .iter()
+            .any(|&(h, a)| h == hart && a == addr)
+    }
+
+    /// A store to `addr` invalidates every hart's reservation
+    /// naming it (exact-address granularity, like the CPU's own
+    /// check). Called on every RAM store.
+    fn invalidate_reservations(&mut self, addr: u64) {
+        self.reservations.retain(|&(_, a)| a != addr);
     }
 
     pub fn ram_range(&self) -> (u64, u64) {
@@ -212,18 +278,14 @@ impl SystemBus {
     }
 
     /// 64-bit MMIO read for the CLINT (mtime/mtimecmp are 64-bit).
+    /// MSIP sits at 0x0000 + 4*hart, MTIMECMP at 0x4000 + 8*hart;
+    /// [`Clint::read64`] decodes the hart from the offset.
     fn read_u64_mmio(&self, addr: u64) -> Option<u64> {
         if !addr.is_multiple_of(8) {
             return None;
         }
         if (CLINT_BASE..=CLINT_END).contains(&addr) {
-            let off = addr - CLINT_BASE;
-            return Some(match off {
-                0x0000 => self.clint.msip as u64,
-                0x4000 => self.clint.mtimecmp,
-                0xbff8 => self.clint.mtime,
-                _ => 0,
-            });
+            return Some(self.clint.read64(addr - CLINT_BASE));
         }
         None
     }
@@ -233,13 +295,7 @@ impl SystemBus {
             return false;
         }
         if (CLINT_BASE..=CLINT_END).contains(&addr) {
-            let off = addr - CLINT_BASE;
-            match off {
-                0x0000 => self.clint.msip = (value & 1) as u32,
-                0x4000 => self.clint.mtimecmp = value,
-                0xbff8 => self.clint.mtime = value,
-                _ => {}
-            }
+            self.clint.write(addr - CLINT_BASE, value);
             return true;
         }
         false
@@ -285,6 +341,9 @@ impl SystemBus {
     fn write_byte(&mut self, addr: u64, value: u8) -> bool {
         if self.in_ram(addr) {
             self.ram[(addr - RAM_BASE) as usize] = value;
+            // A RAM store invalidates every hart's reservation on
+            // this exact address (LR/SC, cross-hart).
+            self.invalidate_reservations(addr);
             return true;
         }
         match addr {
@@ -356,6 +415,85 @@ impl SystemBus {
             }
         }
         true
+    }
+}
+
+/// A shareable handle to one [`SystemBus`]: N CPUs step against
+/// the same bus through clones of this handle (each CPU owns one;
+/// the underlying bus is the same `Rc`). All mutation goes through
+/// the `RefCell` borrow, one access at a time — the system runner
+/// steps the harts strictly one after another (round-robin), so no
+/// access ever nests inside another. A borrow held across a CPU
+/// step would panic: callers must drop `borrow_mut()` guards
+/// before stepping a hart.
+#[derive(Clone)]
+pub struct SharedBus(pub Rc<RefCell<SystemBus>>);
+
+impl SharedBus {
+    pub fn new(bus: SystemBus) -> Self {
+        Self(Rc::new(RefCell::new(bus)))
+    }
+
+    pub fn borrow(&self) -> std::cell::Ref<'_, SystemBus> {
+        self.0.borrow()
+    }
+
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, SystemBus> {
+        self.0.borrow_mut()
+    }
+}
+
+impl MemoryBus for SharedBus {
+    fn read_u8(&mut self, addr: u64) -> Result<u8, Trap> {
+        self.0.borrow_mut().read_u8(addr)
+    }
+
+    fn read_u16(&mut self, addr: u64) -> Result<u16, Trap> {
+        self.0.borrow_mut().read_u16(addr)
+    }
+
+    fn read_u32(&mut self, addr: u64) -> Result<u32, Trap> {
+        self.0.borrow_mut().read_u32(addr)
+    }
+
+    fn read_u64(&mut self, addr: u64) -> Result<u64, Trap> {
+        self.0.borrow_mut().read_u64(addr)
+    }
+
+    fn write_u8(&mut self, addr: u64, value: u8) -> Result<(), Trap> {
+        self.0.borrow_mut().write_u8(addr, value)
+    }
+
+    fn write_u16(&mut self, addr: u64, value: u16) -> Result<(), Trap> {
+        self.0.borrow_mut().write_u16(addr, value)
+    }
+
+    fn write_u32(&mut self, addr: u64, value: u32) -> Result<(), Trap> {
+        self.0.borrow_mut().write_u32(addr, value)
+    }
+
+    fn write_u64(&mut self, addr: u64, value: u64) -> Result<(), Trap> {
+        self.0.borrow_mut().write_u64(addr, value)
+    }
+
+    fn fetch_u16(&mut self, addr: u64) -> Result<u16, Trap> {
+        self.0.borrow_mut().fetch_u16(addr)
+    }
+
+    fn fetch_u32(&mut self, addr: u64) -> Result<u32, Trap> {
+        self.0.borrow_mut().fetch_u32(addr)
+    }
+
+    fn register_reservation(&mut self, hart: usize, addr: u64) {
+        self.0.borrow_mut().register_reservation(hart, addr);
+    }
+
+    fn clear_reservation(&mut self, hart: usize) {
+        self.0.borrow_mut().clear_reservation(hart);
+    }
+
+    fn reservation_valid(&mut self, hart: usize, addr: u64) -> bool {
+        self.0.borrow_mut().reservation_valid(hart, addr)
     }
 }
 
@@ -618,5 +756,37 @@ mod tests {
         assert!(b.ram[0x100..0x105].iter().all(|&x| x == 0));
         assert!(!b.write_ram(RAM_BASE + 128 * 1024 * 1024 - 2, b"toolong"));
         assert!(!b.zero_ram(RAM_BASE - 1, 4));
+    }
+
+    #[test]
+    fn cross_hart_store_invalidates_lr_reservations() {
+        // LR/SC across harts: a store by ANY hart to the reserved
+        // address clears every hart's reservation for it (the
+        // RISC-V rule — a reservation is lost when another hart
+        // writes the address). A store elsewhere leaves them alone.
+        let mut b = SystemBus::with_harts(crate::RAM_SIZE_DEFAULT, 4);
+        let addr = RAM_BASE + 0x1000;
+        b.register_reservation(0, addr);
+        b.register_reservation(2, addr);
+        assert!(b.reservation_valid(0, addr));
+        assert!(b.reservation_valid(2, addr));
+        // A store elsewhere: both reservations survive.
+        b.write_u8(RAM_BASE + 0x2000, 1).unwrap();
+        assert!(b.reservation_valid(0, addr));
+        assert!(b.reservation_valid(2, addr));
+        // A store to the reserved address: both are gone.
+        b.write_u8(addr, 1).unwrap();
+        assert!(!b.reservation_valid(0, addr));
+        assert!(!b.reservation_valid(2, addr));
+        // A 32-bit store clears a reservation on any byte it covers.
+        b.register_reservation(0, addr + 4);
+        b.write_u32(addr + 4, 0xdeadbeef).unwrap();
+        assert!(!b.reservation_valid(0, addr + 4));
+        // Clearing one hart's reservation leaves the other's.
+        b.register_reservation(0, addr);
+        b.register_reservation(1, addr);
+        b.clear_reservation(0);
+        assert!(!b.reservation_valid(0, addr));
+        assert!(b.reservation_valid(1, addr));
     }
 }
