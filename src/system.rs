@@ -31,6 +31,19 @@
 //!   `mtime` so `time` == `mtime` holds on every hart; if every
 //!   running hart is waiting, time advances 10,000 ticks per round
 //!   (the old single-hart behaviour).
+//!
+//! Two run modes exist. The sequential mode above steps the harts
+//! round-robin on the calling thread; it is the default. The
+//! parallel mode (`parallel: true`, set with
+//! [`SystemEmulator::set_parallel`]) runs one OS thread per hart,
+//! with the shared bus providing the synchronization (lock-free
+//! RAM, a mutex-guarded device block, atomic CLINT) — see
+//! [`crate::bus::SharedBus`]. Single-threaded stays the default
+//! until the threaded path proves itself faster AND correct; both
+//! modes must produce the same guest-visible behavior (the thread
+//! interleaving itself is nondeterministic — the same guest and
+//! input can interleave differently run to run — but the guest
+//! may not observe a difference in any single-hart-visible state).
 //! * ECALL-S/U is intercepted as an SBI call (see [`crate::sbi`]),
 //!   including HSM hart-start (the runner applies the queued start
 //!   before the target hart's next step) and IPI (MSIP per hart).
@@ -47,15 +60,17 @@
 //! a guest failure, not a hang: the run stops with `Failed`.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rv_core::{
-    Cpu, CsrFile, MemoryBus, PrivilegeMode, StepOutcome, Sv39Memory, TrapKind, CSR_MISA, MIP_MEIP,
-    MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP,
+    Cpu, CsrFile, MemoryBus, PrivilegeMode, StepOutcome, Sv39Memory, TrapKind, CSR_MIP, CSR_MISA,
+    CSR_MTVEC, MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP,
 };
 
-use crate::bus::{HartState, SharedBus, SystemBus};
-use crate::plic::Plic;
+use crate::bus::{HartState, SharedBus};
 use crate::sbi::SystemCpu;
 use crate::{DTB_OFFSET_FROM_TOP, RAM_BASE, RAM_SIZE_DEFAULT};
 
@@ -264,6 +279,462 @@ impl Default for SystemRunOptions {
     }
 }
 
+/// State shared between the per-hart threads in parallel mode (and
+/// the sequential runner, which uses the same helpers so the two
+/// modes cannot drift apart). The shared bus owns the RAM, the
+/// devices and the CLINT; this struct owns only the runner-side
+/// coordination: the per-hart MTIP-suppression table, the stop
+/// flag, the per-hart waiting flags, and the lock that serializes
+/// "all harts are waiting" time advances.
+pub struct HartShared {
+    /// The shared bus (RAM + devices + CLINT + HSM).
+    pub bus: SharedBus,
+    /// Per hart: the mtimecmp value whose timer firing was already
+    /// forwarded to STIP (`u64::MAX` = none forwarded yet — a
+    /// genuine mtimecmp of MAX never fires, so the sentinel cannot
+    /// collide with a real forward). MTIP stays suppressed until
+    /// the guest programs a different mtimecmp (see
+    /// [`forward_machine_interrupt`]). Plain atomics, not a mutex:
+    /// this table is read on EVERY step (see
+    /// [`refresh_interrupts`]), and a lock there would tax the hot
+    /// path; each hart only ever touches its own slot, and a reset
+    /// rewrites the whole table while no hart runs.
+    pub mtip_forwarded_mtimecmp: Vec<AtomicU64>,
+    /// Set when a run ends (halt / fault / budget exhausted):
+    /// hart threads check it once per step and exit promptly.
+    pub stop: AtomicBool,
+    /// Per hart: true while the hart is asleep in WFI.
+    pub waiting: Vec<AtomicBool>,
+    /// Serializes the all-waiting time advance: exactly one thread
+    /// advances the time base while every running hart waits, so
+    /// the advance is exactly 10,000 per round (as in sequential
+    /// mode), not 10,000 per waiting hart.
+    pub advance_lock: Mutex<()>,
+}
+
+impl HartShared {
+    fn new(bus: SharedBus, harts: usize) -> Self {
+        let mut waiting = Vec::with_capacity(harts);
+        for _ in 0..harts {
+            waiting.push(AtomicBool::new(false));
+        }
+        let mut mtip_forwarded_mtimecmp = Vec::with_capacity(harts);
+        for _ in 0..harts {
+            mtip_forwarded_mtimecmp.push(AtomicU64::new(u64::MAX));
+        }
+        Self {
+            bus,
+            mtip_forwarded_mtimecmp,
+            stop: AtomicBool::new(false),
+            waiting,
+            advance_lock: Mutex::new(()),
+        }
+    }
+}
+
+/// Apply one queued SBI HSM hart-start request to `cpu`: the hart
+/// enters S-mode at the requested address with a0 = hartid and
+/// a1 = the opaque value the caller passed (the DTB address, for a
+/// kernel boot). Its cycle counter is set to the current `mtime`
+/// so `time` == `mtime` holds from its first step.
+fn apply_start(cpu: &mut SystemCpu, hart: usize, start_addr: u64, opaque: u64, mtime: u64, ram_size: u64) {
+    cpu.regs = [0; 32];
+    cpu.fregs = [0; 32];
+    cpu.pc = start_addr;
+    cpu.privilege = PrivilegeMode::Supervisor;
+    cpu.reservation = None;
+    cpu.csrs = CsrFile::new();
+    cpu.csrs.raw_write(CSR_MISA, MISA_RESET);
+    cpu.csrs.apply_handoff_delegation();
+    cpu.cycles = mtime;
+    cpu.instret = 0;
+    cpu.halted = false;
+    cpu.wfi = false;
+    cpu.set_reg(10, hart as u64); // a0 = hartid
+    cpu.set_reg(11, opaque); // a1 = opaque (DTB address)
+    cpu.set_reg(2, RAM_BASE + ram_size - 16);
+}
+
+/// Step one hart once and account the retired instruction to the
+/// shared time base (`mtime` is derived from the busiest hart's
+/// step count, so the busiest hart sets the machine time — see
+/// [`crate::bus::SharedBus`]).
+fn step_one(cpu: &mut SystemCpu, bus: &SharedBus) -> StepOutcome {
+    let outcome = cpu.step();
+    bus.note_step(cpu.hart_id);
+    outcome
+}
+
+/// Translate a hart's step outcome into a run outcome
+/// (`Some` ends the run). Shared by the sequential and parallel
+/// runners so the two modes cannot drift apart. The Ecall arm is
+/// the SBI dispatch (a delegated ECALL already went to the
+/// S-mode handler and is not SBI); the Ebreak arm is the proven
+/// core's 0xdead halt convention; the Interrupt arm forwards a
+/// machine interrupt taken to address 0 (no M handler installed)
+/// to its S-level bit and MRETs, exactly as the old sequential
+/// loop did.
+fn handle_step_outcome(
+    cpu: &mut SystemCpu,
+    outcome: StepOutcome,
+    hart: usize,
+    shared: &HartShared,
+) -> Option<SystemOutcome> {
+    match outcome {
+        StepOutcome::Ran | StepOutcome::Waiting => None,
+        StepOutcome::Trapped(trap) => {
+            // The trap was already taken to the handler. If there
+            // is no handler (pc == 0: *tvec unset), the guest is
+            // lost — fail loudly, don't spin.
+            if cpu.pc == 0 {
+                Some(SystemOutcome::Failed(format!(
+                    "hart {hart}: trap {:?} (tval {:#x}) taken to address 0 — no handler installed",
+                    trap.kind, trap.tval
+                )))
+            } else {
+                None
+            }
+        }
+        StepOutcome::Ecall(kind) => {
+            // Only an ECALL that actually trapped to M-mode is an
+            // SBI call for this runner. A delegated ECALL —
+            // ECALL-U with medeleg bit 8 set, as Linux/RustOS set
+            // it — was already delivered to the S-mode handler at
+            // stvec by take_trap, and the kernel owns it: it is a
+            // syscall, not SBI. M-mode after the step means
+            // firmware call; S-mode means delegated to the kernel
+            // — just keep running.
+            if cpu.privilege != PrivilegeMode::Machine {
+                return None;
+            }
+            match kind {
+                TrapKind::EcallS | TrapKind::EcallU => {
+                    if crate::sbi::handle_sbi(cpu) {
+                        // The ECALL was taken as a trap (mepc =
+                        // the ECALL, MPP = the caller). Advance
+                        // past it and return to the caller.
+                        cpu.return_from_ecall();
+                        None
+                    } else {
+                        Some(SystemOutcome::Failed("SBI call not handled".to_string()))
+                    }
+                }
+                _ => Some(SystemOutcome::Failed(
+                    "ECALL from M-mode with no firmware".to_string(),
+                )),
+            }
+        }
+        StepOutcome::Ebreak => {
+            // The proven core's halt convention: a0 = 0xdead,
+            // exit code in a1.
+            if cpu.reg(10) == 0xdead {
+                Some(SystemOutcome::Halted(cpu.reg(11) as i64))
+            } else {
+                Some(SystemOutcome::Failed(
+                    "EBREAK (not the 0xdead halt convention)".to_string(),
+                ))
+            }
+        }
+        StepOutcome::Interrupt(cause) => {
+            // The interrupt was already taken to *tvec. When there
+            // is no M-mode handler (pc == 0), emulate the minimal
+            // M-mode firmware (forward + MRET); otherwise the
+            // guest's own handler runs — keep stepping.
+            if cpu.pc == 0 && !forward_taken_machine_interrupt(cpu, shared, cause) {
+                Some(SystemOutcome::Failed(format!(
+                    "hart {hart}: machine interrupt {cause} with no handler installed"
+                )))
+            } else {
+                None
+            }
+        }
+        StepOutcome::Halted => Some(SystemOutcome::Halted(0)),
+    }
+}
+
+/// Forward a machine interrupt that the CPU already took to
+/// address 0 (no M handler installed) to its S-level pending bit
+/// and MRET back to the interrupted code. Returns false for an
+/// interrupt this firmware cannot forward (the run then fails
+/// rather than spinning on it). The MRET is correct here because
+/// a trap WAS taken (mepc/MPP hold the interrupted code); the
+/// proactive [`forward_machine_interrupt`] must NOT mret, because
+/// no trap was taken there.
+fn forward_taken_machine_interrupt(
+    cpu: &mut SystemCpu,
+    shared: &HartShared,
+    cause: u64,
+) -> bool {
+    let hart = cpu.hart_id;
+    match cause {
+        7 => {
+            // Machine timer: remember which mtimecmp this firing
+            // belongs to, so the pump does not re-assert MTIP
+            // until the guest programs a new timer.
+            let mtimecmp = shared.bus.mtimecmp(hart);
+            if let Some(slot) = shared.mtip_forwarded_mtimecmp.get(hart) {
+                slot.store(mtimecmp, Ordering::Relaxed);
+            }
+            cpu.set_interrupt_pending(MIP_MTIP, false);
+            cpu.set_interrupt_pending(MIP_STIP, true);
+        }
+        11 => {
+            // Machine external: forward to the S-level bit.
+            cpu.set_interrupt_pending(MIP_SEIP, true);
+        }
+        3 => {
+            // Machine software: forward to the S-level bit.
+            cpu.set_interrupt_pending(MIP_SSIP, true);
+        }
+        _ => return false,
+    }
+    cpu.mret();
+    true
+}
+
+/// Proactively forward pending machine interrupts to S-mode
+/// for a hart sitting in M-mode with mtvec == 0 (no M handler
+/// installed): the machine bit is cleared and the S-level bit
+/// set, so the CPU never takes the interrupt to address 0 in the
+/// first place. No trap was taken here, so there is deliberately
+/// NO step and NO mret — the hart simply continues at its current
+/// pc with the S-level bit pending, which is exactly the state
+/// the post-trap forward leaves it in (see
+/// [`forward_taken_machine_interrupt`]).
+///
+/// MTIP is suppressed after a forward until the guest programs a
+/// new mtimecmp, or the M-trap would retake forever and STI would
+/// never run. The suppression also lives in
+/// [`refresh_interrupts`], so the cleared MTIP is not re-asserted
+/// on the next step.
+fn forward_machine_interrupt(cpu: &mut SystemCpu, shared: &HartShared) {
+    let hart = cpu.hart_id;
+    if cpu.privilege != PrivilegeMode::Machine || cpu.csrs.raw(CSR_MTVEC) != 0 {
+        return;
+    }
+    if cpu.csrs.raw(CSR_MIP) & MIP_MTIP != 0 {
+        let cmp = shared.bus.mtimecmp(hart);
+        let forwarded = shared
+            .mtip_forwarded_mtimecmp
+            .get(hart)
+            .map(|a| a.load(Ordering::Relaxed))
+            .unwrap_or(u64::MAX);
+        if forwarded != cmp {
+            cpu.set_interrupt_pending(MIP_MTIP, false);
+            cpu.set_interrupt_pending(MIP_STIP, true);
+            if let Some(slot) = shared.mtip_forwarded_mtimecmp.get(hart) {
+                slot.store(cmp, Ordering::Relaxed);
+            }
+        }
+    }
+    if cpu.csrs.raw(CSR_MIP) & MIP_MEIP != 0 {
+        cpu.set_interrupt_pending(MIP_MEIP, false);
+        cpu.set_interrupt_pending(MIP_SEIP, true);
+    }
+    if cpu.csrs.raw(CSR_MIP) & MIP_MSIP != 0 {
+        cpu.set_interrupt_pending(MIP_MSIP, false);
+        cpu.set_interrupt_pending(MIP_SSIP, true);
+    }
+}
+
+/// Refresh a hart's pending-interrupt state from the shared bus
+/// before its next step: timer (lock-free, from the atomic CLINT)
+/// and PLIC (only when the PLIC generation counter moved, so the
+/// device mutex is not taken on every step).
+fn refresh_interrupts(cpu: &mut SystemCpu, shared: &HartShared, last_plic_gen: &mut u64) {
+    let hart = cpu.hart_id;
+    let (meip, seip) = if shared.bus.plic_generation() != *last_plic_gen {
+        *last_plic_gen = shared.bus.plic_generation();
+        shared.bus.plic_irq_pending_both(hart)
+    } else {
+        let mip = cpu.csrs.raw(CSR_MIP);
+        (mip & MIP_MEIP != 0, mip & MIP_SEIP != 0)
+    };
+    // MTIP is suppressed while the guest's current mtimecmp is
+    // the one already forwarded to STIP (see
+    // `forward_machine_interrupt`); without this, the cleared
+    // MTIP would be re-asserted on every step and an M-mode hart
+    // with mtvec == 0 would retake the interrupt forever.
+    let forwarded = shared
+        .mtip_forwarded_mtimecmp
+        .get(hart)
+        .map(|a| a.load(Ordering::Relaxed))
+        .unwrap_or(u64::MAX);
+    let mtip = shared.bus.timer_pending(hart) && forwarded != shared.bus.mtimecmp(hart);
+    // STIP is LEVEL-DRIVEN from the timer (like the old pump,
+    // which set `stip = timer_pending` every round) — it must
+    // NOT depend on the MTIP forward. The RustOS kernel never
+    // sets MIE.MTIE (it enables the timer via sie.STIE only), so
+    // MTIP is never taken and the forward never runs; without a
+    // level-driven STIP the tick never reaches S-mode and the boot
+    // hart idles in WFI forever after "scheduler live" (the
+    // round-11 boot stall: 2B steps, no prompt, pc in the idle
+    // loop). The SBI set_timer handler clears STIP when the guest
+    // re-arms, and this re-asserts it only once the new deadline
+    // passes — the same contract the old pump had.
+    let stip = shared.bus.timer_pending(hart);
+    let msip = shared.bus.clint().msip(hart) != 0;
+    cpu.set_interrupt_pending(MIP_MTIP, mtip);
+    cpu.set_interrupt_pending(MIP_STIP, stip);
+    cpu.set_interrupt_pending(MIP_MSIP, msip);
+    cpu.set_interrupt_pending(MIP_MEIP, meip);
+    cpu.set_interrupt_pending(MIP_SEIP, seip);
+}
+
+/// Are all currently-started harts asleep in WFI? Used by a
+/// waiting hart to decide whether to advance the time base (the
+/// all-waiting advance): with nobody stepping, the clock would
+/// otherwise never move and a timer could never wake a sleeper.
+fn all_running_waiting(shared: &HartShared) -> bool {
+    let n = shared.waiting.len();
+    let mut any_started = false;
+    for hart in 0..n {
+        if shared.bus.hart_state(hart) == HartState::Started {
+            any_started = true;
+            if !shared.waiting[hart].load(Ordering::Relaxed) {
+                return false;
+            }
+        }
+    }
+    any_started
+}
+
+/// Claim a batch of shared steps for one hart thread: the
+/// returned count is at most `remaining` and at most
+/// `BATCH_STEPS`, and the shared total advances by exactly the
+/// claimed amount, so `--max-instructions` keeps total-step
+/// semantics across threads.
+fn claim_batch(shared_total: &AtomicU64, remaining: u64) -> u64 {
+    const BATCH_STEPS: u64 = 4096;
+    let want = remaining.min(BATCH_STEPS);
+    loop {
+        let cur = shared_total.load(Ordering::Relaxed);
+        if cur >= remaining {
+            return 0;
+        }
+        let take = want.min(remaining - cur);
+        match shared_total.compare_exchange_weak(
+            cur,
+            cur + take,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return take,
+            Err(_) => continue,
+        }
+    }
+}
+
+/// One hart's loop in parallel mode. `cpu` is this hart's CPU
+/// (owned by the thread for the whole chunk); `shared` is the
+/// runner coordination; `shared_total`/`budget` are the batched
+/// step budget; `result` is the first-wins run-outcome slot.
+/// Returns the hart's final state (halted / failed / out of
+/// budget / still running when stopped by another hart).
+fn hart_thread_loop(
+    cpu: &mut SystemCpu,
+    shared: &HartShared,
+    shared_total: &AtomicU64,
+    budget: u64,
+    result: &Mutex<Option<SystemOutcome>>,
+) {
+    let hart = cpu.hart_id;
+    let mut last_plic_gen = shared.bus.plic_generation();
+    let mut my_budget: u64 = 0;
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        // Apply a queued HSM start for this hart before its
+        // next step (a start can arrive while the hart runs).
+        if let Some((start_addr, opaque)) = shared.bus.take_hart_start_req(hart) {
+            let mtime = shared.bus.mtime();
+            let ram_size = shared.bus.ram_size();
+            apply_start(cpu, hart, start_addr, opaque, mtime, ram_size);
+        }
+        if shared.bus.hart_state(hart) != HartState::Started {
+            // Not started yet (or stopped by the guest): idle
+            // briefly and re-check; the supervisor spawns this
+            // hart's thread only once it starts, but a hart can
+            // also be stopped again by SBI HSM.
+            std::thread::sleep(Duration::from_micros(100));
+            continue;
+        }
+        if my_budget == 0 {
+            my_budget = claim_batch(shared_total, budget);
+            if my_budget == 0 {
+                return;
+            }
+        }
+        refresh_interrupts(cpu, shared, &mut last_plic_gen);
+        forward_machine_interrupt(cpu, shared);
+        if shared.bus.hart_state(hart) != HartState::Started {
+            continue;
+        }
+        if cpu.wfi {
+            shared.waiting[hart].store(true, Ordering::Relaxed);
+            // Sleep in 100 us slices and re-check: an interrupt
+            // (timer, UART, IPI) or a stop wakes the hart. When
+            // every running hart waits, advance the time base so
+            // a timer can fire.
+            let mut slept = 0u32;
+            while cpu.wfi && !shared.stop.load(Ordering::Relaxed) {
+                if all_running_waiting(shared) {
+                    // Exactly one thread advances the time base
+                    // (the lock serializes it); the next loop
+                    // iteration re-checks the timer.
+                    if let Ok(_guard) = shared.advance_lock.try_lock() {
+                        shared.bus.advance_time(10_000);
+                    }
+                }
+                std::thread::sleep(Duration::from_micros(100));
+                slept += 1;
+                if slept >= 100 {
+                    // Re-check interrupts every ~10 ms even
+                    // without a wake, so a missed wake cannot
+                    // park the hart forever.
+                    break;
+                }
+                refresh_interrupts(cpu, shared, &mut last_plic_gen);
+                // Wake promptly: `cpu.wfi` only clears when the CPU
+                // steps, so a pending interrupt would otherwise
+                // wait out the full ~10 ms sleep. Any mip bit set
+                // is a conservative wake — the outer loop steps,
+                // and if nothing is actually enabled the CPU
+                // re-enters WFI immediately. (Without this, a guest
+                // that idles in WFI between virtio completions ran
+                // at half speed: every completion waited up to
+                // 10 ms for the periodic re-check.)
+                if cpu.csrs.raw(CSR_MIP)
+                    & (MIP_MTIP | MIP_MSIP | MIP_MEIP | MIP_STIP | MIP_SSIP | MIP_SEIP)
+                    != 0
+                {
+                    break;
+                }
+            }
+            shared.waiting[hart].store(false, Ordering::Relaxed);
+            // Keep the hart's cycle count in step with `mtime` so
+            // a deadline computed from `time` does not land in the
+            // past the moment it wakes (same resync as the
+            // sequential loop).
+            cpu.cycles = shared.bus.mtime();
+            // The WFI wait itself does not retire an
+            // instruction; loop around and step (or sleep again).
+            continue;
+        }
+        let outcome = step_one(cpu, &shared.bus);
+        my_budget -= 1;
+        if let Some(run_outcome) = handle_step_outcome(cpu, outcome, hart, shared) {
+            let mut slot = result.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(run_outcome);
+            }
+            shared.stop.store(true, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
 pub struct SystemEmulator {
     /// Hart 0 — the field the GUI and tests have always used.
     pub cpu: SystemCpu,
@@ -272,16 +743,23 @@ pub struct SystemEmulator {
     pub ram_size: u64,
     /// Address of the DTB built for a Linux boot, if any.
     pub dtb_addr: Option<u64>,
-    /// Host-stdin bytes queued by the CLI's reader thread (see
-    /// `set_stdin_receiver`): drained into the UART once per run
-    /// step. `None` when nothing feeds stdin (headless runs, the
-    /// GUI) — the prompt still comes up, it just never gets typed
-    /// input.
-    stdin_rx: Option<Receiver<u8>>,
-    /// Per hart: the mtimecmp value whose timer firing was already
-    /// forwarded to STIP. MTIP stays suppressed until the guest
-    /// programs a different mtimecmp (see [`SystemEmulator::pump`]).
-    mtip_forwarded_mtimecmp: Vec<Option<u64>>,
+    /// Runner-side coordination shared with the per-hart
+    /// threads in parallel mode (MTIP-suppression table, stop
+    /// flag, waiting flags, time-advance lock). The shared bus
+    /// itself lives inside it (`shared.bus`); the CPUs hold their
+    /// own clones of the same `SharedBus`.
+    shared: Arc<HartShared>,
+    /// Run one OS thread per hart (`run_parallel`) instead of
+    /// stepping the harts round-robin on the calling thread.
+    /// Default false — single-threaded stays the default until
+    /// the threaded path proves itself faster AND correct.
+    parallel: bool,
+    /// Last PLIC generation the sequential pump saw (see
+    /// [`SystemEmulator::pump`]): the PLIC bits are recomputed
+    /// from the bus only when the generation moved, so a quiet
+    /// PLIC costs no device-mutex lock per round. Starts at
+    /// `u64::MAX` so the first pump always recomputes.
+    last_plic_gen: u64,
 }
 
 impl SystemEmulator {
@@ -295,12 +773,13 @@ impl SystemEmulator {
     /// the guest starts them with SBI HSM hart-start.
     pub fn with_harts(ram_size: u64, harts: usize) -> Self {
         let harts = harts.max(1);
-        let shared = SharedBus::new(SystemBus::with_harts(ram_size, harts));
-        let mut cpu0 = Cpu::new(Sv39Memory::new(shared.clone()));
+        let shared_bus = SharedBus::with_harts(ram_size, harts);
+        let shared = Arc::new(HartShared::new(shared_bus.clone(), harts));
+        let mut cpu0 = Cpu::new(Sv39Memory::new(shared_bus.clone()));
         cpu0.hart_id = 0;
         let mut extra = Vec::with_capacity(harts - 1);
         for i in 1..harts {
-            let mut c = Cpu::new(Sv39Memory::new(shared.clone()));
+            let mut c = Cpu::new(Sv39Memory::new(shared_bus.clone()));
             c.hart_id = i;
             extra.push(c);
         }
@@ -309,8 +788,9 @@ impl SystemEmulator {
             extra_cpus: extra,
             ram_size,
             dtb_addr: None,
-            stdin_rx: None,
-            mtip_forwarded_mtimecmp: vec![None; harts],
+            shared,
+            parallel: false,
+            last_plic_gen: u64::MAX,
         }
     }
 
@@ -337,15 +817,21 @@ impl SystemEmulator {
     }
 
     /// Running state of hart `hart` (from the shared bus).
-    fn hart_state(&mut self, hart: usize) -> HartState {
-        self.cpu
-            .bus
-            .inner()
-            .borrow()
-            .hart_states
-            .get(hart)
-            .copied()
-            .unwrap_or(HartState::Stopped)
+    fn hart_state(&self, hart: usize) -> HartState {
+        self.shared.bus.hart_state(hart)
+    }
+
+    /// Enable or disable parallel mode: one OS thread per hart
+    /// instead of round-robin stepping on the calling thread.
+    /// Single-threaded stays the default until the threaded path
+    /// proves itself faster AND correct.
+    pub fn set_parallel(&mut self, parallel: bool) {
+        self.parallel = parallel;
+    }
+
+    /// Is parallel mode enabled?
+    pub fn is_parallel(&self) -> bool {
+        self.parallel
     }
 
     /// PCs of all harts, in hart order (for `--dump-regs` and
@@ -381,25 +867,13 @@ impl SystemEmulator {
                 let off = seg.file_offset as usize;
                 let len = seg.file_size as usize;
                 let bytes = &data[off..off + len];
-                if !self
-                    .cpu
-                    .bus
-                    .inner()
-                    .borrow_mut()
-                    .write_ram(seg.paddr, bytes)
-                {
+                if !self.shared.bus.write_ram(seg.paddr, bytes) {
                     return Err(LoadError::SegmentOutOfRam);
                 }
             }
             if seg.mem_size > seg.file_size {
                 let bss_addr = seg.paddr + seg.file_size;
-                if !self
-                    .cpu
-                    .bus
-                    .inner()
-                    .borrow_mut()
-                    .zero_ram(bss_addr, seg.mem_size - seg.file_size)
-                {
+                if !self.shared.bus.zero_ram(bss_addr, seg.mem_size - seg.file_size) {
                     return Err(LoadError::SegmentOutOfRam);
                 }
             }
@@ -425,7 +899,7 @@ impl SystemEmulator {
 
     /// Load a flat binary at `addr` and jump to it.
     pub fn load_binary(&mut self, data: &[u8], addr: u64) -> bool {
-        if !self.cpu.bus.inner().borrow_mut().write_ram(addr, data) {
+        if !self.shared.bus.write_ram(addr, data) {
             return false;
         }
         self.reset_cpu(addr);
@@ -434,7 +908,7 @@ impl SystemEmulator {
 
     /// Load a disk image for virtio-blk (slot 0).
     pub fn load_disk(&mut self, image: Vec<u8>) {
-        self.cpu.bus.inner().borrow_mut().load_disk(image);
+        self.shared.bus.load_disk(image);
     }
 
     /// Load a Linux kernel plus an optional initrd, build a DTB, and
@@ -462,7 +936,7 @@ impl SystemEmulator {
             Err(_) if is_flat_image(kernel) => {
                 // Flat Image: load at 0x80200000 (RAM_BASE + 0x200000).
                 let addr = KERNEL_FLAT_LOAD;
-                if !self.cpu.bus.inner().borrow_mut().write_ram(addr, kernel) {
+                if !self.shared.bus.write_ram(addr, kernel) {
                     return Err(LoadError::SegmentOutOfRam);
                 }
                 self.reset_cpu(addr);
@@ -502,14 +976,14 @@ impl SystemEmulator {
         let mut initrd_range = None;
         if let Some(initrd) = initrd {
             let start = reserved_start;
-            if !self.cpu.bus.inner().borrow_mut().write_ram(start, initrd) {
+            if !self.shared.bus.write_ram(start, initrd) {
                 return Err(LoadError::SegmentOutOfRam);
             }
             initrd_range = Some((start, start + initrd.len() as u64));
         }
         let dtb =
             crate::dtb::build_dtb_multi(self.ram_size, bootargs, initrd_range, self.hart_count());
-        if !self.cpu.bus.inner().borrow_mut().write_ram(dtb_addr, &dtb) {
+        if !self.shared.bus.write_ram(dtb_addr, &dtb) {
             return Err(LoadError::SegmentOutOfRam);
         }
         self.cpu.set_reg(10, 0); // a0 = hartid
@@ -553,21 +1027,10 @@ impl SystemEmulator {
             cpu.halted = false;
             cpu.wfi = false;
         }
-        let n = self.hart_count();
-        {
-            let mut bus = self.cpu.bus.inner().borrow_mut();
-            for (i, s) in bus.hart_states.iter_mut().enumerate() {
-                *s = if i == 0 {
-                    HartState::Started
-                } else {
-                    HartState::Stopped
-                };
-            }
-            for r in bus.hart_start_reqs.iter_mut() {
-                *r = None;
-            }
+        self.shared.bus.reset_hart_states();
+        for slot in &self.shared.mtip_forwarded_mtimecmp {
+            slot.store(u64::MAX, Ordering::Relaxed);
         }
-        self.mtip_forwarded_mtimecmp = vec![None; n];
         self.dtb_addr = None;
     }
 
@@ -577,153 +1040,93 @@ impl SystemEmulator {
     /// for a kernel boot). Its cycle counter is set to the current
     /// `mtime` so `time` == `mtime` holds from its first step.
     fn apply_hart_start_requests(&mut self) {
-        let reqs: Vec<Option<(u64, u64)>> = {
-            let mut bus = self.cpu.bus.inner().borrow_mut();
-            // Take each request out in place (leaving None): the
-            // vec must keep its length, or a later hart_start
-            // would index out of bounds. `std::mem::take` on the
-            // whole vec would empty it.
-            bus.hart_start_reqs.iter_mut().map(|r| r.take()).collect()
-        };
-        let mtime = self.cpu.bus.inner().borrow().clint.mtime;
+        let mtime = self.shared.bus.mtime();
         let ram_size = self.ram_size;
-        for (hart, req) in reqs.into_iter().enumerate() {
-            if let Some((start_addr, opaque)) = req {
+        for hart in 0..self.hart_count() {
+            if let Some((start_addr, opaque)) = self.shared.bus.take_hart_start_req(hart) {
                 let cpu = self.cpu_for(hart);
-                cpu.regs = [0; 32];
-                cpu.fregs = [0; 32];
-                cpu.pc = start_addr;
-                cpu.privilege = PrivilegeMode::Supervisor;
-                cpu.reservation = None;
-                cpu.csrs = CsrFile::new();
-                cpu.csrs.raw_write(CSR_MISA, MISA_RESET);
-                cpu.csrs.apply_handoff_delegation();
-                cpu.cycles = mtime;
-                cpu.instret = 0;
-                cpu.halted = false;
-                cpu.wfi = false;
-                cpu.set_reg(10, hart as u64); // a0 = hartid
-                cpu.set_reg(11, opaque); // a1 = opaque (DTB address)
-                cpu.set_reg(2, RAM_BASE + ram_size - 16);
+                apply_start(cpu, hart, start_addr, opaque, mtime, ram_size);
             }
         }
     }
 
     /// Feed a byte to the guest UART (keyboard / terminal input).
     pub fn push_input(&mut self, b: u8) {
-        self.cpu.bus.inner().borrow_mut().push_input(b);
+        self.shared.bus.push_input(b);
     }
 
-    /// Wire host stdin into the guest UART: bytes the sender's
-    /// thread reads from host stdin are drained into the UART
-    /// once per run step (see [`SystemEmulator::pump`]). The
-    /// reader thread lives in the caller (the CLI spawns one that
-    /// blocks on stdin and forwards bytes over the channel); the
-    /// emulation loop itself never blocks on stdin. Drop the
-    /// sender (or just never send) and the guest runs headless
-    /// exactly as before.
+    /// Wire host stdin into the guest UART: a detached drain
+    /// thread owns the receiver and forwards each byte to the
+    /// UART as it arrives (raising its PLIC IRQ, as
+    /// `push_input` does). The reader thread lives in the caller
+    /// (the CLI spawns one that blocks on stdin and forwards
+    /// bytes over the channel); the drain thread never blocks
+    /// the emulation loop. Drop the sender (or just never send)
+    /// and the guest runs headless exactly as before. CLI-only:
+    /// the GUI never sets a stdin receiver.
     pub fn set_stdin_receiver(&mut self, rx: Receiver<u8>) {
-        self.stdin_rx = Some(rx);
+        let bus = self.shared.bus.clone();
+        std::thread::spawn(move || {
+            while let Ok(b) = rx.recv() {
+                bus.push_input(b);
+            }
+        });
     }
 
     /// Mirror the guest UART output to host stdout (the CLI enables
     /// this for `--system` / `--kernel` runs).
     pub fn set_uart_echo(&mut self, echo: bool) {
-        self.cpu.bus.inner().borrow_mut().uart.echo_stdout = echo;
+        self.shared.bus.set_uart_echo(echo);
     }
 
     /// Bytes the guest has written to the UART so far (also the SBI
     /// console output). A copy: the UART output lives behind the
-    /// shared bus's `RefCell`, so a borrow cannot be handed out.
+    /// shared bus's device mutex.
     pub fn uart_output(&mut self) -> Vec<u8> {
-        self.cpu.bus.inner().borrow().uart.output.clone()
+        self.shared.bus.uart_output()
     }
 
-    /// Advance the CLINT one core cycle and push the device pending
-    /// bits into every hart's MIP. Called once per run round (and
-    /// once per WFI wake check). MTIP is suppressed while the
-    /// guest's current mtimecmp is the one already forwarded to
-    /// STIP on that hart; STIP itself is level-driven from the
+    /// Push the device pending bits into every hart's MIP.
+    /// Called once per run round (sequential mode). There is no
+    /// CLINT tick any more: `mtime` is derived from the busiest
+    /// hart's step count (see [`crate::bus::SharedBus`]), and the
+    /// UART input queue is drained when an event arrives (see
+    /// [`SharedBus::push_input_event`]) or by the stdin drain
+    /// thread — never by the run loop. MTIP is suppressed while
+    /// the guest's current mtimecmp is the one already forwarded
+    /// to STIP on that hart; STIP itself is level-driven from the
     /// timer, so it clears when the guest programs a new (future)
     /// timer via SBI TIME set_timer. SEIP comes straight from the
     /// PLIC's S context for that hart — a kernel enables S-context
     /// sources, and there is no M firmware to set M-context enables
     /// — while MEIP comes from the M context.
     fn pump(&mut self) {
-        let states: Vec<(bool, bool, bool, bool, bool)> = {
-            let mut bus = self.cpu.bus.inner().borrow_mut();
-            bus.clint.tick(1);
-            let n = bus.hart_count();
-            let mut states = Vec::with_capacity(n);
-            for h in 0..n {
-                let pending = bus.clint.timer_pending(h);
-                let mtip = pending
-                    && self.mtip_forwarded_mtimecmp.get(h).copied().flatten()
-                        != Some(bus.clint.mtimecmp(h));
-                states.push((
-                    mtip,
-                    bus.clint.msip(h) != 0,
-                    bus.plic.irq_pending(Plic::context(h, 0)),
-                    bus.plic.irq_pending(Plic::context(h, 1)),
-                    pending,
-                ));
+        let shared = self.shared.clone();
+        // The PLIC bits are recomputed from the bus only when the
+        // generation moved since the last pump, so a quiet PLIC
+        // costs no device-mutex lock at all. The cursor must NOT
+        // be shared across harts inside one pump: the bits live in
+        // each hart's own mip, so when the generation moved every
+        // hart gets a fresh sentinel (forcing its own recompute);
+        // when it did not move, every hart keeps its own bits.
+        // The cursor starts at u64::MAX so the first pump always
+        // recomputes.
+        let gen = shared.bus.plic_generation();
+        let moved = gen != self.last_plic_gen;
+        self.last_plic_gen = gen;
+        for h in 0..self.hart_count() {
+            // A stopped hart does not step, so its mip bits are
+            // dead state until it starts (a start resets its
+            // CSRs); refreshing it every round is pure overhead —
+            // in an smp4 boot where only hart 0 runs, that was
+            // three quarters of the pump's work.
+            if self.hart_state(h) == HartState::Stopped {
+                continue;
             }
-            states
-        };
-        for (h, (mtip, msip, meip, seip, stip)) in states.into_iter().enumerate() {
             let cpu = self.cpu_for(h);
-            cpu.set_interrupt_pending(MIP_MTIP, mtip);
-            cpu.set_interrupt_pending(MIP_MSIP, msip);
-            cpu.set_interrupt_pending(MIP_MEIP, meip);
-            cpu.set_interrupt_pending(MIP_SEIP, seip);
-            cpu.set_interrupt_pending(MIP_STIP, stip);
+            let mut cursor = if moved { u64::MAX } else { gen };
+            refresh_interrupts(cpu, &shared, &mut cursor);
         }
-        self.cpu.bus.inner().borrow_mut().pump_input();
-        // Host stdin forwarding: drain whatever the CLI's reader
-        // thread has queued into the UART (raising its PLIC IRQ,
-        // as `push_input` does). `try_recv` never blocks, so a
-        // quiet stdin costs one empty channel poll per step.
-        if let Some(rx) = &self.stdin_rx {
-            while let Ok(b) = rx.try_recv() {
-                self.cpu.bus.inner().borrow_mut().push_input(b);
-            }
-        }
-    }
-
-    /// The minimal M-mode firmware for a machine interrupt taken
-    /// with no M handler installed (pc == 0 after the take): forward
-    /// it to the S-level pending bit and MRET back to the interrupted
-    /// code. Returns false for an interrupt this firmware cannot
-    /// forward (the run then fails rather than spinning on it).
-    fn forward_machine_interrupt(&mut self, hart: usize, cause: u64) -> bool {
-        match cause {
-            7 => {
-                // Machine timer: remember which mtimecmp this firing
-                // belongs to, so the pump does not re-assert MTIP
-                // until the guest programs a new timer.
-                let mtimecmp = self.cpu.bus.inner().borrow().clint.mtimecmp(hart);
-                if hart >= self.mtip_forwarded_mtimecmp.len() {
-                    self.mtip_forwarded_mtimecmp.resize(hart + 1, None);
-                }
-                self.mtip_forwarded_mtimecmp[hart] = Some(mtimecmp);
-                let cpu = self.cpu_for(hart);
-                cpu.set_interrupt_pending(MIP_MTIP, false);
-                cpu.set_interrupt_pending(MIP_STIP, true);
-            }
-            11 => {
-                // Machine external: forward to the S-level bit.
-                let cpu = self.cpu_for(hart);
-                cpu.set_interrupt_pending(MIP_SEIP, true);
-            }
-            3 => {
-                // Machine software: forward to the S-level bit.
-                let cpu = self.cpu_for(hart);
-                cpu.set_interrupt_pending(MIP_SSIP, true);
-            }
-            _ => return false,
-        }
-        self.cpu_for(hart).mret();
-        true
     }
 
     /// Step hart 0 once (the single-hart entry point; `run` steps
@@ -741,35 +1144,53 @@ impl SystemEmulator {
     /// `apply_hart_start_requests` at the top of the next round —
     /// stepping it in between would fetch at pc 0.
     pub fn step_hart(&mut self, hart: usize) -> StepOutcome {
+        let bus = self.shared.bus.clone();
+        self.step_hart_with_bus(hart, &bus)
+    }
+
+    /// Like [`SystemEmulator::step_hart`], but reuses the caller's
+    /// bus handle instead of cloning the `Arc` per step — the
+    /// sequential run loop calls this once per hart per round, and
+    /// an `Arc` clone + drop per retired instruction is measurable
+    /// there (it was ~a third of the sequential path's time).
+    fn step_hart_with_bus(&mut self, hart: usize, bus: &SharedBus) -> StepOutcome {
         if self.hart_state(hart) == HartState::Stopped {
             return StepOutcome::Waiting;
         }
-        let pending_start = self
-            .cpu
-            .bus
-            .inner()
-            .borrow()
-            .hart_start_reqs
-            .get(hart)
-            .copied()
-            .flatten()
-            .is_some();
-        if pending_start {
+        if bus.has_pending_start(hart) {
             return StepOutcome::Waiting;
         }
-        self.cpu_for(hart).step()
+        let cpu = self.cpu_for(hart);
+        step_one(cpu, bus)
     }
 
     /// Run until the guest halts, the step budget runs out, or the
     /// guest fails (trap to an uninstalled handler, ECALL from
-    /// M-mode, ...). The harts step round-robin, one step per hart
-    /// per round, in hart order; `steps` counts hart-steps (a round
-    /// of 4 harts is 4 steps). A hart asleep in WFI gets its cycle
-    /// count resynced to `mtime` before its step, so `time` ==
-    /// `mtime` holds on every hart.
+    /// M-mode, ...). Dispatches to the sequential or the parallel
+    /// runner by the `parallel` flag (see
+    /// [`SystemEmulator::set_parallel`]).
     pub fn run(&mut self, opts: SystemRunOptions) -> SystemRunResult {
+        if self.parallel {
+            self.run_parallel(opts)
+        } else {
+            self.run_sequential(opts)
+        }
+    }
+
+    /// Sequential runner: the harts step round-robin, one step per
+    /// hart per round, in hart order; `steps` counts hart-steps (a
+    /// round of 4 harts is 4 steps, including WFI waits). A hart
+    /// asleep in WFI gets its cycle count resynced to `mtime`
+    /// before its step, so `time` == `mtime` holds on every hart.
+    /// Deterministic: the same guest and the same input always
+    /// produce the same interleaving.
+    fn run_sequential(&mut self, opts: SystemRunOptions) -> SystemRunResult {
         let mut steps = 0u64;
         let harts = self.hart_count();
+        // Hoisted out of the loop: cloning either `Arc` per retired
+        // instruction cost ~a third of this loop's time.
+        let shared = self.shared.clone();
+        let bus = shared.bus.clone();
         while steps < opts.max_steps {
             self.apply_hart_start_requests();
             self.pump();
@@ -787,120 +1208,37 @@ impl SystemEmulator {
                 // the past the moment it wakes.
                 let wfi = self.cpu_for(hart).wfi;
                 if wfi {
-                    let mtime = self.cpu.bus.inner().borrow().clint.mtime;
+                    let mtime = bus.mtime();
                     self.cpu_for(hart).cycles = mtime;
                 }
-                match self.step_hart(hart) {
-                    StepOutcome::Ran => {
-                        all_waiting = false;
-                    }
-                    StepOutcome::Trapped(trap) => {
-                        all_waiting = false;
-                        // The trap was already taken to the handler. If
-                        // there is no handler (pc == 0: *tvec unset),
-                        // the guest is lost — fail loudly, don't spin.
-                        let pc0 = self.cpu_for(hart).pc == 0;
-                        if pc0 {
-                            return SystemRunResult {
-                                outcome: SystemOutcome::Failed(format!(
-                                    "hart {hart}: trap {:?} (tval {:#x}) taken to address 0 — no handler installed",
-                                    trap.kind, trap.tval
-                                )),
-                                steps: steps + 1,
-                            };
-                        }
-                    }
-                    StepOutcome::Ecall(kind) => {
-                        all_waiting = false;
-                        // Only an ECALL that actually trapped to
-                        // M-mode is an SBI call for this runner. A
-                        // delegated ECALL — ECALL-U with medeleg bit
-                        // 8 set, as Linux/RustOS set it — was already
-                        // delivered to the S-mode handler at stvec by
-                        // take_trap, and the kernel owns it: it is a
-                        // syscall, not SBI. Handling it as SBI used
-                        // to swallow the syscall (handle_sbi answered
-                        // NOT_SUPPORTED for the syscall number) and
-                        // return_from_ecall then jumped to the stale
-                        // MEPC+4 — the kernel's last SBI return
-                        // address — in U-mode, faulting the next
-                        // fetch. So: M-mode after the step means
-                        // firmware call; S-mode means delegated to
-                        // the kernel — just keep running.
-                        if self.cpu_for(hart).privilege == PrivilegeMode::Machine {
-                            match kind {
-                                TrapKind::EcallS | TrapKind::EcallU => {
-                                    let cpu = self.cpu_for(hart);
-                                    if crate::sbi::handle_sbi(cpu) {
-                                        // The ECALL was taken as a trap (mepc =
-                                        // the ECALL, MPP = the caller). Advance
-                                        // past it and return to the caller.
-                                        cpu.return_from_ecall();
-                                    } else {
-                                        return SystemRunResult {
-                                            outcome: SystemOutcome::Failed(
-                                                "SBI call not handled".to_string(),
-                                            ),
-                                            steps: steps + 1,
-                                        };
-                                    }
-                                }
-                                _ => {
-                                    return SystemRunResult {
-                                        outcome: SystemOutcome::Failed(
-                                            "ECALL from M-mode with no firmware".to_string(),
-                                        ),
-                                        steps: steps + 1,
-                                    };
-                                }
-                            }
-                        }
-                    }
-                    StepOutcome::Ebreak => {
-                        // The proven core's halt convention: a0 = 0xdead,
-                        // exit code in a1.
-                        let cpu = self.cpu_for(hart);
-                        if cpu.reg(10) == 0xdead {
-                            return SystemRunResult {
-                                outcome: SystemOutcome::Halted(cpu.reg(11) as i64),
-                                steps: steps + 1,
-                            };
-                        }
-                        return SystemRunResult {
-                            outcome: SystemOutcome::Failed(
-                                "EBREAK (not the 0xdead halt convention)".to_string(),
-                            ),
-                            steps: steps + 1,
-                        };
-                    }
-                    StepOutcome::Interrupt(cause) => {
-                        all_waiting = false;
-                        // The interrupt was already taken to *tvec. When
-                        // there is no M-mode handler (pc == 0), emulate
-                        // the minimal M-mode firmware (forward + MRET);
-                        // otherwise the guest's own handler runs — keep
-                        // stepping.
-                        let pc0 = self.cpu_for(hart).pc == 0;
-                        if pc0 && !self.forward_machine_interrupt(hart, cause) {
-                            return SystemRunResult {
-                                outcome: SystemOutcome::Failed(format!(
-                                    "hart {hart}: machine interrupt {cause} with no handler installed"
-                                )),
-                                steps: steps + 1,
-                            };
-                        }
-                    }
-                    StepOutcome::Waiting => {
-                        // No instruction executed: this hart is asleep
-                        // in WFI (or stopped). Time advances below
-                        // only when every running hart is waiting.
-                    }
-                    StepOutcome::Halted => {
-                        return SystemRunResult {
-                            outcome: SystemOutcome::Halted(0),
-                            steps,
-                        };
-                    }
+                // Proactively forward machine interrupts for a
+                // hart sitting in M-mode with no handler installed,
+                // so the step never takes one to address 0.
+                {
+                    let cpu = self.cpu_for(hart);
+                    forward_machine_interrupt(cpu, &shared);
+                }
+                let outcome = self.step_hart_with_bus(hart, &bus);
+                let is_halted = outcome == StepOutcome::Halted;
+                let is_waiting = outcome == StepOutcome::Waiting;
+                if !is_waiting {
+                    all_waiting = false;
+                }
+                // The outcome handler needs the CPU and the shared
+                // state at once; the hoisted `Arc` clone keeps the
+                // two borrows disjoint.
+                let run_outcome = {
+                    let cpu = self.cpu_for(hart);
+                    handle_step_outcome(cpu, outcome, hart, &shared)
+                };
+                if let Some(run_outcome) = run_outcome {
+                    // The faulting step counts, except a halted
+                    // CPU, which executed nothing.
+                    let steps = if is_halted { steps } else { steps + 1 };
+                    return SystemRunResult {
+                        outcome: run_outcome,
+                        steps,
+                    };
                 }
                 steps += 1;
                 if steps >= opts.max_steps {
@@ -909,28 +1247,104 @@ impl SystemEmulator {
             }
             if all_waiting {
                 // No hart made progress: advance time so a timer can
-                // wake a sleeper (10,000 cycles = 10,000 mtime ticks
-                // per waiting round — the CLINT ticks 1:1 with
-                // cycles, so `time` == `mtime`). Every hart's cycle
-                // counter advances by the same amount: `time` is the
-                // cycle count, and if only `mtime` jumped, `mtime`
-                // would run ahead of `time` and every SBI re-arm
-                // (deadline = `time` + 100k) would land behind
-                // `mtime` — the tick would fire immediately, forever,
-                // and the scheduler would preempt every task every
-                // couple of steps (TOTAL_TICKS hit 193,907 in a 400M-step
-                // boot that way, and init starved).
-                self.cpu.bus.inner().borrow_mut().clint.tick(10_000);
-                for h in 0..harts {
-                    let cpu = self.cpu_for(h);
-                    cpu.cycles = cpu.cycles.wrapping_add(10_000);
-                }
+                // wake a sleeper (10,000 ticks per waiting round).
+                // `time` is derived from the shared clock, so
+                // advancing the base moves `time` and `mtime`
+                // together — the old code had to bump every hart's
+                // cycle counter by the same amount to keep them in
+                // step, which the derived clock makes unnecessary.
+                bus.advance_time(10_000);
             }
         }
         SystemRunResult {
             outcome: SystemOutcome::MaxSteps,
             steps,
         }
+    }
+
+    /// Parallel runner: one OS thread per hart (`thread::scope`,
+    /// so no thread outlives the run). A supervisor loop on the
+    /// calling thread spawns a thread for each hart as it starts
+    /// (hart 0 is started at load; the rest arrive via SBI HSM),
+    /// and stops the run when the step budget is exhausted, a
+    /// hart halts or fails, or no hart is running any more. `steps`
+    /// counts retired instructions across all harts (batched
+    /// claims of at most 4096 per hart keep `--max-instructions`
+    /// total-step semantics); unlike the sequential runner it does
+    /// NOT count WFI waits. The interleaving is nondeterministic
+    /// by nature — the same guest and input can interleave
+    /// differently run to run — but no single-hart-visible state
+    /// may differ from the sequential run.
+    fn run_parallel(&mut self, opts: SystemRunOptions) -> SystemRunResult {
+        let harts = self.hart_count();
+        let shared = self.shared.clone();
+        shared.stop.store(false, Ordering::Relaxed);
+        for w in &shared.waiting {
+            w.store(false, Ordering::Relaxed);
+        }
+        let shared_total = AtomicU64::new(0);
+        let result: Mutex<Option<SystemOutcome>> = Mutex::new(None);
+        // Split the CPUs into disjoint borrows (hart 0 is
+        // `self.cpu`, the rest are `extra_cpus` in hart order) so
+        // each thread owns one CPU for the whole run.
+        let mut cpus: Vec<Option<&mut SystemCpu>> = Vec::with_capacity(harts);
+        cpus.push(Some(&mut self.cpu));
+        for c in &mut self.extra_cpus {
+            cpus.push(Some(c));
+        }
+        std::thread::scope(|scope| {
+            let mut spawned = vec![false; harts];
+            loop {
+                // Spawn a thread for each newly-started hart.
+                for hart in 0..harts {
+                    if !spawned[hart]
+                        && shared.bus.hart_state(hart) == HartState::Started
+                    {
+                        if let Some(cpu) = cpus[hart].take() {
+                            spawned[hart] = true;
+                            let shared = &shared;
+                            let shared_total = &shared_total;
+                            let result = &result;
+                            let budget = opts.max_steps;
+                            scope.spawn(move || {
+                                hart_thread_loop(cpu, shared, shared_total, budget, result);
+                            });
+                        }
+                    }
+                }
+                if shared.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if shared_total.load(Ordering::Relaxed) >= opts.max_steps {
+                    shared.stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                if result.lock().unwrap().is_some() {
+                    shared.stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                // Nobody left to run: no hart can issue the SBI
+                // call that would start another one, so the run
+                // ends (as MaxSteps, like the sequential runner
+                // spinning to its budget with every hart stopped).
+                if !(0..harts).any(|h| shared.bus.hart_state(h) == HartState::Started) {
+                    shared.stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(500));
+            }
+            // Scope exit joins every spawned thread. The stop flag
+            // is set on every break above, so a thread asleep in
+            // WFI or idling on an unstarted hart wakes and returns
+            // within ~100 us.
+        });
+        let steps = shared_total.load(Ordering::Relaxed);
+        let outcome = result
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(SystemOutcome::MaxSteps);
+        SystemRunResult { outcome, steps }
     }
 
     /// Trace one instruction (pc + decoded form) to stderr, in the
@@ -1000,9 +1414,16 @@ impl SystemEmulator {
 mod tests {
     use super::*;
     use crate::dtb::build_dtb;
+
+    /// Read physical RAM bytes in tests (through the shared bus
+    /// snapshot — the old `bus.inner().borrow().ram[..]` indexing
+    /// is gone with the RefCell bus).
+    fn ram(emu: &SystemEmulator, addr: u64, len: usize) -> Vec<u8> {
+        emu.shared.bus.ram_snapshot(addr, len).unwrap()
+    }
     use rv_core::{
-        CSR_MEDELEG, CSR_MEPC, CSR_MIDELEG, CSR_MIE, CSR_MIP, CSR_MSTATUS, MIP_MTIP, MIP_STIP,
-        MSTATUS_MPP_SHIFT,
+        CSR_MEDELEG, CSR_MEPC, CSR_MIDELEG, CSR_MIE, CSR_MIP, CSR_MSTATUS, CSR_SCAUSE, CSR_SIE,
+        CSR_STVEC, MIP_MTIP, MIP_STIP, MSTATUS_MPP_SHIFT,
     };
 
     /// The sample hello ELF from the proven core's workspace. It
@@ -1116,18 +1537,16 @@ mod tests {
         assert_eq!(emu.dtb_addr, Some(dtb_addr));
         // The DTB sits at dtb_addr with the FDT magic bytes
         // (0xd00dfeed, big-endian on the wire).
-        let off = (dtb_addr - RAM_BASE) as usize;
         assert_eq!(
-            &emu.cpu.bus.inner().borrow().ram[off..off + 4],
-            &[0xd0, 0x0d, 0xfe, 0xed],
+            ram(&emu, dtb_addr, 4),
+            vec![0xd0, 0x0d, 0xfe, 0xed],
             "DTB magic at the DTB address"
         );
         // The initrd sits just below the DTB.
         let initrd_start = dtb_addr - initrd.len() as u64;
-        let off = (initrd_start - RAM_BASE) as usize;
         assert_eq!(
-            &emu.cpu.bus.inner().borrow().ram[off..off + initrd.len()],
-            initrd
+            ram(&emu, initrd_start, initrd.len()),
+            initrd.to_vec()
         );
     }
 
@@ -1238,19 +1657,27 @@ mod tests {
             .iter()
             .all(|s| s.paddr + s.mem_size <= dtb_addr));
         {
-            let borrowed = emu.cpu.bus.inner().borrow();
-            let ram = &borrowed.ram;
             // The 2 MiB below the image start stays zero.
-            assert!(ram[0..0x200000].iter().all(|&b| b == 0));
-            assert_eq!(&ram[0x200000..0x200100], &[0x11; 0x100][..]);
-            assert!(ram[0x200100..0x400000].iter().all(|&b| b == 0));
-            assert_eq!(&ram[0x1000000..0x1001000], &[0xAA; 0x1000][..]);
-            assert_eq!(&ram[0x1200000..0x1202000], &[0xBB; 0x2000][..]);
-            assert_eq!(&ram[0x1400000..0x1400100], &[0xCC; 0x100][..]);
-            assert!(ram[0x1202000..0x1203000].iter().all(|&b| b == 0));
+            assert!(ram(&emu, RAM_BASE, 0x200000).iter().all(|&b| b == 0));
+            assert_eq!(ram(&emu, RAM_BASE + 0x200000, 0x100), vec![0x11; 0x100]);
+            assert!(ram(&emu, RAM_BASE + 0x200100, 0x400000 - 0x200100)
+                .iter()
+                .all(|&b| b == 0));
             assert_eq!(
-                &ram[(dtb_addr - RAM_BASE) as usize..(dtb_addr - RAM_BASE) as usize + 4],
-                &[0xd0, 0x0d, 0xfe, 0xed]
+                ram(&emu, RAM_BASE + 0x1000000, 0x1000),
+                vec![0xAA; 0x1000]
+            );
+            assert_eq!(
+                ram(&emu, RAM_BASE + 0x1200000, 0x2000),
+                vec![0xBB; 0x2000]
+            );
+            assert_eq!(ram(&emu, RAM_BASE + 0x1400000, 0x100), vec![0xCC; 0x100]);
+            assert!(ram(&emu, RAM_BASE + 0x1202000, 0x1000)
+                .iter()
+                .all(|&b| b == 0));
+            assert_eq!(
+                ram(&emu, dtb_addr, 4),
+                vec![0xd0, 0x0d, 0xfe, 0xed]
             );
         }
         // S-mode handoff as usual.
@@ -1258,6 +1685,62 @@ mod tests {
         assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb159);
         assert_eq!(emu.cpu.reg(10), 0);
         assert_eq!(emu.cpu.reg(11), dtb_addr);
+    }
+
+    #[test]
+    fn load_linux_kernel_six_segment_layout_haystack_bytes() {
+        // Joel's real vmlinux has SIX PT_LOAD segments (p_paddr 0x0,
+        // 0xe00000, 0x1000000, 0x1200000, 0x1800000, 0x1a00000). The
+        // 2026-12-07 stall put the kernel spinning in __pi_strlen on
+        // a string at virtual 0xffffffff81ab9b1e — physical
+        // 0x81cb9b1e, which is 0xb9b1e bytes into the sixth segment
+        // (addr2line: compat_vdso_end). This pins the loader for that
+        // exact address: the sixth segment's file bytes must land
+        // there verbatim and its BSS tail must be zero, so a strlen
+        // over those bytes sees the ELF's own contents rather than
+        // stale or shifted data.
+        let mut seg6 = vec![0u8; 0xb9b1e + 64];
+        for (i, b) in seg6.iter_mut().enumerate() {
+            *b = (i & 0xff) as u8;
+        }
+        let seg6_len = seg6.len() as u64;
+        let elf = make_test_elf(
+            0xffff_ffff_8000_0000,
+            &[
+                (0xffff_ffff_8000_0000, 0x0, &[0x11; 0x100], 0x200000),
+                (0xffff_ffff_80e0_0000, 0xe00000, &[0xAA; 0x1000], 0x1000),
+                (0xffff_ffff_8100_0000, 0x1000000, &[0xBB; 0x2000], 0x3000),
+                (0xffff_ffff_8120_0000, 0x1200000, &[0xCC; 0x100], 0x100),
+                (0xffff_ffff_8180_0000, 0x1800000, &[0xDD; 0x100], 0x100),
+                (0xffff_ffff_81a0_0000, 0x1a00000, &seg6, seg6_len + 0x1000),
+            ],
+        );
+        let mut emu = SystemEmulator::with_default_ram();
+        let info = emu
+            .load_linux_kernel(&elf, None, "console=ttyS0")
+            .expect("six-segment vmlinux-shaped ELF loads");
+        assert_eq!(
+            info.segments.iter().map(|s| s.paddr).collect::<Vec<_>>(),
+            vec![
+                KERNEL_FLAT_LOAD,
+                KERNEL_FLAT_LOAD + 0xe00000,
+                KERNEL_FLAT_LOAD + 0x1000000,
+                KERNEL_FLAT_LOAD + 0x1200000,
+                KERNEL_FLAT_LOAD + 0x1800000,
+                KERNEL_FLAT_LOAD + 0x1a00000,
+            ]
+        );
+        {
+            // The haystack address: physical 0x81cb9b1e is 0xb9b1e
+            // bytes into the sixth segment.
+            let hay = ram(&emu, 0x81cb9b1e, 64);
+            assert_eq!(hay[0], (0xb9b1e & 0xff) as u8);
+            assert_eq!(hay[1], ((0xb9b1e + 1) & 0xff) as u8);
+            assert_eq!(hay[63], ((0xb9b1e + 63) & 0xff) as u8);
+            // The sixth segment's BSS tail (past file size) is zero.
+            let bss = KERNEL_FLAT_LOAD + 0x1a00000 + seg6_len;
+            assert!(ram(&emu, bss, 0x1000).iter().all(|&b| b == 0));
+        }
     }
 
     #[test]
@@ -1302,11 +1785,9 @@ mod tests {
         assert_eq!(flat_info.entry, KERNEL_FLAT_LOAD);
         assert_eq!(elf_info.entry, KERNEL_FLAT_LOAD);
         assert_eq!(elf_emu.cpu.pc, flat_emu.cpu.pc);
-        let flat_ram = flat_emu.cpu.bus.inner().borrow();
-        let elf_ram = elf_emu.cpu.bus.inner().borrow();
         assert_eq!(
-            &flat_ram.ram[0x200000..0x200010],
-            &elf_ram.ram[0x200000..0x200010]
+            ram(&flat_emu, RAM_BASE + 0x200000, 0x10),
+            ram(&elf_emu, RAM_BASE + 0x200000, 0x10)
         );
     }
 
@@ -1325,9 +1806,13 @@ mod tests {
         assert_eq!(info.entry, 0x8020_0000);
         assert_eq!(emu.cpu.pc, 0x8020_0000);
         assert_eq!(info.segments[0].paddr, 0x8020_0000);
-        let borrowed = emu.cpu.bus.inner().borrow();
-        assert_eq!(&borrowed.ram[0x200000..0x200080], &[0x11; 0x80][..]);
-        assert!(borrowed.ram[0x200080..0x200100].iter().all(|&b| b == 0));
+        assert_eq!(
+            ram(&emu, RAM_BASE + 0x200000, 0x80),
+            vec![0x11; 0x80]
+        );
+        assert!(ram(&emu, RAM_BASE + 0x200080, 0x80)
+            .iter()
+            .all(|&b| b == 0));
     }
 
     #[test]
@@ -1407,13 +1892,22 @@ mod tests {
         emu.set_stdin_receiver(rx);
         tx.send(b'k').unwrap();
         tx.send(b'\n').unwrap();
-        emu.pump();
+        // The drain thread forwards asynchronously: wait (bounded)
+        // for both bytes to land in the UART FIFO.
+        let start = std::time::Instant::now();
+        while emu.shared.bus.uart_input_len() < 2 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "stdin drain thread did not deliver the bytes"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         // Both bytes reached the UART FIFO and raised its IRQ.
-        assert_eq!(emu.cpu.bus.inner().borrow().uart.input.len(), 2);
-        assert_ne!(emu.cpu.bus.inner().borrow().plic.pending & (1 << 10), 0);
+        assert_eq!(emu.shared.bus.uart_input_len(), 2);
+        assert_ne!(emu.shared.bus.plic_pending_bits() & (1 << 10), 0);
         // A second pump with nothing queued changes nothing.
         emu.pump();
-        assert_eq!(emu.cpu.bus.inner().borrow().uart.input.len(), 2);
+        assert_eq!(emu.shared.bus.uart_input_len(), 2);
     }
 
     #[test]
@@ -1432,11 +1926,7 @@ mod tests {
     fn ebreak_dead_halts_with_exit_code() {
         let mut emu = SystemEmulator::with_default_ram();
         // ebreak at RAM_BASE; a0/a1 preset by the test harness.
-        emu.cpu
-            .bus
-            .inner()
-            .borrow_mut()
-            .write_ram(RAM_BASE, &0x0010_0073u32.to_le_bytes());
+        emu.shared.bus.write_ram(RAM_BASE, &0x0010_0073u32.to_le_bytes());
         emu.reset_cpu(RAM_BASE);
         emu.cpu.set_reg(10, 0xdead);
         emu.cpu.set_reg(11, 42);
@@ -1450,11 +1940,7 @@ mod tests {
     #[test]
     fn ebreak_without_dead_magic_fails() {
         let mut emu = SystemEmulator::with_default_ram();
-        emu.cpu
-            .bus
-            .inner()
-            .borrow_mut()
-            .write_ram(RAM_BASE, &0x0010_0073u32.to_le_bytes());
+        emu.shared.bus.write_ram(RAM_BASE, &0x0010_0073u32.to_le_bytes());
         emu.reset_cpu(RAM_BASE);
         let result = emu.run(SystemRunOptions {
             max_steps: 100,
@@ -1468,11 +1954,7 @@ mod tests {
         let mut emu = SystemEmulator::with_default_ram();
         // 0xffffffff is an illegal instruction; mtvec is 0, so the
         // trap has nowhere to go.
-        emu.cpu
-            .bus
-            .inner()
-            .borrow_mut()
-            .write_ram(RAM_BASE, &0xffff_ffffu32.to_le_bytes());
+        emu.shared.bus.write_ram(RAM_BASE, &0xffff_ffffu32.to_le_bytes());
         emu.reset_cpu(RAM_BASE);
         let result = emu.run(SystemRunOptions {
             max_steps: 100,
@@ -1506,8 +1988,12 @@ mod tests {
     #[test]
     fn machine_timer_forward_returns_to_supervisor() {
         let mut emu = forward_setup();
-        emu.cpu.bus.inner().borrow_mut().clint.set_mtimecmp(0, 100);
-        assert!(emu.forward_machine_interrupt(0, 7));
+        emu.shared.bus.clint().set_mtimecmp(0, 100);
+        assert!(forward_taken_machine_interrupt(
+            &mut emu.cpu,
+            &emu.shared.clone(),
+            7
+        ));
         // MRET back to the interrupted S-mode code.
         assert_eq!(emu.cpu.privilege, PrivilegeMode::Supervisor);
         assert_eq!(emu.cpu.pc, RAM_BASE + 0x100);
@@ -1516,15 +2002,15 @@ mod tests {
         assert_ne!(emu.cpu.csrs.raw(CSR_MIP) & MIP_STIP, 0);
         assert_eq!(emu.cpu.csrs.raw(CSR_MIP) & MIP_MTIP, 0);
         // The pump does not re-assert MTIP for the same mtimecmp...
-        emu.cpu.bus.inner().borrow_mut().clint.mtime = 200; // timer still pending
+        emu.shared.bus.set_mtime(200); // timer still pending
         emu.pump();
         assert_eq!(emu.cpu.csrs.raw(CSR_MIP) & MIP_MTIP, 0);
         assert_ne!(emu.cpu.csrs.raw(CSR_MIP) & MIP_STIP, 0);
         // ...but a new mtimecmp re-arms it.
-        emu.cpu.bus.inner().borrow_mut().clint.set_mtimecmp(0, 300);
+        emu.shared.bus.clint().set_mtimecmp(0, 300);
         emu.pump();
         assert_eq!(emu.cpu.csrs.raw(CSR_MIP) & MIP_MTIP, 0); // mtime 200 < 300
-        emu.cpu.bus.inner().borrow_mut().clint.mtime = 300;
+        emu.shared.bus.set_mtime(300);
         emu.pump();
         assert_ne!(emu.cpu.csrs.raw(CSR_MIP) & MIP_MTIP, 0);
     }
@@ -1532,30 +2018,38 @@ mod tests {
     #[test]
     fn machine_interrupt_forward_other_causes() {
         let mut emu = forward_setup();
-        assert!(emu.forward_machine_interrupt(0, 11)); // MEI -> SEIP
+        assert!(forward_taken_machine_interrupt(
+            &mut emu.cpu,
+            &emu.shared.clone(),
+            11
+        )); // MEI -> SEIP
         assert_ne!(emu.cpu.csrs.raw(CSR_MIP) & MIP_SEIP, 0);
         let mut emu = forward_setup();
-        assert!(emu.forward_machine_interrupt(0, 3)); // MSI -> SSIP
+        assert!(forward_taken_machine_interrupt(
+            &mut emu.cpu,
+            &emu.shared.clone(),
+            3
+        )); // MSI -> SSIP
         assert_ne!(emu.cpu.csrs.raw(CSR_MIP) & MIP_SSIP, 0);
         let mut emu = forward_setup();
-        assert!(!emu.forward_machine_interrupt(0, 9)); // SEI: not forwardable
+        assert!(!forward_taken_machine_interrupt(
+            &mut emu.cpu,
+            &emu.shared.clone(),
+            9
+        )); // SEI: not forwardable
     }
 
     #[test]
     fn timer_interrupt_reaches_supervisor_through_the_run_loop() {
         let mut emu = SystemEmulator::with_default_ram();
         // `j .` at RAM_BASE: the CPU spins here until interrupted.
-        emu.cpu
-            .bus
-            .inner()
-            .borrow_mut()
-            .write_ram(RAM_BASE, &0x0000_006fu32.to_le_bytes());
+        emu.shared.bus.write_ram(RAM_BASE, &0x0000_006fu32.to_le_bytes());
         emu.reset_cpu(RAM_BASE);
         emu.cpu.privilege = PrivilegeMode::Supervisor;
         // Enable the machine timer interrupt; the timer is already
         // pending (mtime 0 >= mtimecmp 0).
         emu.cpu.csrs.raw_write(CSR_MIE, MIP_MTIP);
-        emu.cpu.bus.inner().borrow_mut().clint.set_mtimecmp(0, 0);
+        emu.shared.bus.clint().set_mtimecmp(0, 0);
         let result = emu.run(SystemRunOptions {
             max_steps: 100,
             trace: false,
@@ -1572,6 +2066,61 @@ mod tests {
     }
 
     #[test]
+    fn timer_tick_reaches_supervisor_without_mtie() {
+        // Regression test for the round-11 boot stall: the boot
+        // hart idled in WFI forever after "scheduler live" (2B
+        // steps, no `rustos> ` prompt, pc in the idle loop). Root
+        // cause: STIP was only ever set by the MTIP forward, but
+        // the RustOS kernel never sets MIE.MTIE — it enables the
+        // timer via sie.STIE only — so MTIP is never taken, the
+        // forward never runs, and the tick never reaches S-mode.
+        // STIP must be level-driven from the timer (as the old
+        // pump did), independent of the MTIP forward.
+        let mut emu = SystemEmulator::with_default_ram();
+        // `j .` at RAM_BASE: the CPU spins here until interrupted.
+        emu.shared.bus.write_ram(RAM_BASE, &0x0000_006fu32.to_le_bytes());
+        emu.reset_cpu(RAM_BASE);
+        emu.cpu.privilege = PrivilegeMode::Supervisor;
+        // The OpenSBI-style handoff delegation (mideleg 0x222):
+        // STI is delegated to S, as in the real kernel boot.
+        emu.cpu.csrs.apply_handoff_delegation();
+        // The kernel's enable: sie.STIE only — MIE.MTIE is NEVER
+        // set (mie stays 0), exactly as the real kernel runs.
+        // (Use `write`, not `raw_write`: only the aliasing write
+        // routes sie.STIE into mie.STIE.)
+        emu.cpu.csrs.write(CSR_SIE, MIP_STIP);
+        emu.cpu.csrs.raw_write(CSR_MSTATUS, 0x2); // SIE
+        emu.shared.bus.clint().set_mtimecmp(0, 0); // timer already pending
+        // A plain pump must assert STIP from the timer alone — no
+        // MTIP take, no forward.
+        emu.pump();
+        assert_ne!(
+            emu.cpu.csrs.raw(CSR_MIP) & MIP_STIP,
+            0,
+            "STIP must be level-driven from the timer"
+        );
+        // And the tick is actually taken: stvec points at a `sret`
+        // (0x10200073) at RAM_BASE+0x100, so the hart bounces
+        // between the loop and the handler instead of idling.
+        emu.shared.bus.write_ram(RAM_BASE + 0x100, &0x1020_0073u32.to_le_bytes());
+        emu.cpu.csrs.raw_write(CSR_STVEC, RAM_BASE + 0x100);
+        let result = emu.run(SystemRunOptions {
+            max_steps: 100,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::MaxSteps);
+        // The hart took the STI: scause holds the supervisor
+        // timer interrupt (cause 5, interrupt bit set). (pc alone
+        // cannot prove it — the hart bounces between the `j .`
+        // loop and the `sret` handler, so it may end on either.)
+        assert_eq!(
+            emu.cpu.csrs.raw(CSR_SCAUSE),
+            5 | (1u64 << 63),
+            "the tick never preempted the idle loop"
+        );
+    }
+
+    #[test]
     fn smp_four_harts_boot_stopped_and_share_the_bus() {
         let mut emu = SystemEmulator::with_default_ram_harts(4);
         assert_eq!(emu.hart_count(), 4);
@@ -1585,23 +2134,15 @@ mod tests {
         assert_eq!(emu.hart_state(3), HartState::Stopped);
         // All harts share one bus: a RAM write through hart 0's
         // view is visible through hart 3's view.
-        emu.cpu
-            .bus
-            .inner()
-            .borrow_mut()
-            .write_ram(RAM_BASE + 0x100, b"shared");
+        emu.shared.bus.write_ram(RAM_BASE + 0x100, b"shared");
         assert_eq!(
-            emu.extra_cpus[2].bus.inner().borrow().ram[0x100..0x106],
-            *b"shared"
+            ram(&emu, RAM_BASE + 0x100, 6),
+            b"shared".to_vec()
         );
         // A stopped hart steps as Waiting and never runs: load a
         // halting ebreak at RAM_BASE and run — hart 0 halts, but
         // the stopped harts never even stepped.
-        emu.cpu
-            .bus
-            .inner()
-            .borrow_mut()
-            .write_ram(RAM_BASE, &0x0010_0073u32.to_le_bytes());
+        emu.shared.bus.write_ram(RAM_BASE, &0x0010_0073u32.to_le_bytes());
         emu.reset_cpu(RAM_BASE);
         emu.cpu.set_reg(10, 0xdead);
         emu.cpu.set_reg(11, 7);
@@ -1623,8 +2164,7 @@ mod tests {
             .expect("flat Image loads");
         let dtb_addr = RAM_BASE + emu.ram_size - DTB_OFFSET_FROM_TOP;
         let off = (dtb_addr - RAM_BASE) as usize;
-        let ram = emu.cpu.bus.inner().borrow();
-        let dtb = &ram.ram[off..off + 0x1000];
+        let dtb = ram(&emu, dtb_addr, 0x1000);
         // Node names are plain strings in the DTB: cpu@0..cpu@3
         // present, cpu@4 absent.
         for h in 0..4 {
@@ -1635,7 +2175,6 @@ mod tests {
             );
         }
         assert!(!dtb.windows(6).any(|w| w == b"cpu@4\0"));
-        drop(ram);
         // Hart 0 still gets the OpenSBI handoff.
         assert_eq!(emu.cpu.reg(10), 0);
         assert_eq!(emu.cpu.reg(11), dtb_addr);
@@ -1728,7 +2267,7 @@ mod tests {
         let mut emu = SystemEmulator::with_default_ram();
         emu.load_disk(image.clone());
         let base = crate::VIRTIO_BASE; // slot 0 = blk
-        let mut bus = emu.cpu.bus.inner().borrow_mut();
+        let mut bus = emu.shared.bus.clone();
         // Probe registers.
         assert_eq!(bus.read_u32(base).unwrap(), crate::virtio::VIRTIO_MAGIC);
         assert_eq!(bus.read_u32(base + 0x004).unwrap(), 1); // version: legacy
@@ -1765,10 +2304,16 @@ mod tests {
                                                   // The QueuePFN must land at the block the driver allocated:
                                                   // PFN << guest_page_shift, with the shift surviving the
                                                   // device reset above.
-        assert_eq!(bus.virtio[0].queues[0].desc_addr, block);
-        assert_eq!(bus.virtio[0].queues[0].avail_addr, block + 128 * 16);
         assert_eq!(
-            bus.virtio[0].queues[0].used_addr,
+            bus.with_devices(|d| d.virtio[0].queues[0].desc_addr),
+            block
+        );
+        assert_eq!(
+            bus.with_devices(|d| d.virtio[0].queues[0].avail_addr),
+            block + 128 * 16
+        );
+        assert_eq!(
+            bus.with_devices(|d| d.virtio[0].queues[0].used_addr),
             block + crate::virtio::legacy_used_offset(128) as u64
         );
         // Capacity via byte-wise config reads, as the legacy vm_get does.
@@ -1807,31 +2352,30 @@ mod tests {
         // QueueNotify drains the queue synchronously.
         bus.write_u32(base + 0x050, 0).unwrap();
         // The data buffer holds the disk bytes, status byte is 0.
-        let off = (data - RAM_BASE) as usize;
-        assert_eq!(&bus.ram[off..off + 1024], &image[1024..2048]);
-        assert_eq!(bus.ram[(status - RAM_BASE) as usize], 0);
+        assert_eq!(
+            bus.ram_snapshot(data, 1024).unwrap(),
+            image[1024..2048].to_vec()
+        );
+        assert_eq!(bus.ram_snapshot(status, 1).unwrap()[0], 0);
         // The used ring has one entry: id 0, len 1024 + 1 (status).
         let used = block + crate::virtio::legacy_used_offset(128) as u64;
-        let uoff = (used - RAM_BASE) as usize;
+        let used_bytes = bus.ram_snapshot(used, 12).unwrap();
+        assert_eq!(u16::from_le_bytes([used_bytes[2], used_bytes[3]]), 1);
         assert_eq!(
-            u16::from_le_bytes([bus.ram[uoff + 2], bus.ram[uoff + 3]]),
-            1
-        );
-        assert_eq!(
-            u32::from_le_bytes(bus.ram[uoff + 4..uoff + 8].try_into().unwrap()),
+            u32::from_le_bytes(used_bytes[4..8].try_into().unwrap()),
             0
         );
         assert_eq!(
-            u32::from_le_bytes(bus.ram[uoff + 8..uoff + 12].try_into().unwrap()),
+            u32::from_le_bytes(used_bytes[8..12].try_into().unwrap()),
             1025
         );
         // Completion is visible to the guest two ways: the
         // device's InterruptStatus bit, and the PLIC line for
         // the slot (blk = irq 1). Without the PLIC line Linux
         // never runs virtio_blk's completion handler.
-        assert_ne!(bus.virtio[0].interrupt_status & 1, 0);
+        assert_ne!(bus.with_devices(|d| d.virtio[0].interrupt_status) & 1, 0);
         assert_ne!(
-            bus.plic.pending & (1 << 1),
+            bus.plic_pending_bits() & (1 << 1),
             0,
             "virtio-blk completion must raise PLIC irq 1"
         );
@@ -1854,7 +2398,7 @@ mod tests {
         let mut emu = SystemEmulator::with_default_ram();
         // No load_disk call: the device keeps its default empty image.
         let base = crate::VIRTIO_BASE;
-        let mut bus = emu.cpu.bus.inner().borrow_mut();
+        let mut bus = emu.shared.bus.clone();
         bus.write_u32(base + 0x028, 4096).unwrap();
         bus.write_u32(base + 0x070, 0).unwrap();
         bus.write_u32(base + 0x070, 1).unwrap();
@@ -1902,14 +2446,11 @@ mod tests {
         // The request completed (used ring advanced) with IOERR,
         // the data buffer untouched, the interrupt raised.
         let used = block + crate::virtio::legacy_used_offset(128) as u64;
-        let uoff = (used - RAM_BASE) as usize;
-        assert_eq!(
-            u16::from_le_bytes([bus.ram[uoff + 2], bus.ram[uoff + 3]]),
-            1
-        );
-        assert_eq!(bus.ram[(status - RAM_BASE) as usize], 1);
-        assert_eq!(bus.ram[(data - RAM_BASE) as usize], 0xAA);
-        assert_ne!(bus.virtio[0].interrupt_status & 1, 0);
-        assert_ne!(bus.plic.pending & (1 << 1), 0);
+        let used_bytes = bus.ram_snapshot(used, 4).unwrap();
+        assert_eq!(u16::from_le_bytes([used_bytes[2], used_bytes[3]]), 1);
+        assert_eq!(bus.ram_snapshot(status, 1).unwrap()[0], 1);
+        assert_eq!(bus.ram_snapshot(data, 1).unwrap()[0], 0xAA);
+        assert_ne!(bus.with_devices(|d| d.virtio[0].interrupt_status) & 1, 0);
+        assert_ne!(bus.plic_pending_bits() & (1 << 1), 0);
     }
 }

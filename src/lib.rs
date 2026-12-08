@@ -30,7 +30,7 @@ pub mod system;
 pub mod uart;
 pub mod virtio;
 
-pub use bus::{HartState, SharedBus, SystemBus};
+pub use bus::{HartState, SharedBus};
 pub use clint::Clint;
 pub use fb::{FbFormat, Framebuffer};
 pub use plic::Plic;

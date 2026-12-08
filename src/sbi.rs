@@ -73,7 +73,7 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
     match a7 {
         SBI_LEGACY_PUTCHAR => {
             let ch = cpu.reg(10) as u8;
-            cpu.bus.inner().borrow_mut().uart.push_output(ch);
+            cpu.bus.inner().uart_push_output(ch);
             cpu.set_reg(10, 0);
             true
         }
@@ -81,10 +81,7 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
             let v = cpu
                 .bus
                 .inner()
-                .borrow_mut()
-                .uart
-                .input
-                .pop_front()
+                .uart_pop_input()
                 .map(|b| b as i64)
                 .unwrap_or(-1);
             cpu.set_reg(10, v as u64);
@@ -105,7 +102,7 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                     }
                     let n = out.len() as u64;
                     for b in out {
-                        cpu.bus.inner().borrow_mut().uart.push_output(b);
+                        cpu.bus.inner().uart_push_output(b);
                     }
                     cpu.set_reg(10, n);
                     cpu.set_reg(11, 0);
@@ -118,12 +115,10 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                     // cannot be held across the guest-memory write.
                     let addr = cpu.reg(10);
                     let len = cpu.reg(11) as usize;
-                    let input: Vec<u8> = {
-                        let mut bus = cpu.bus.inner().borrow_mut();
-                        (0..len)
-                            .filter_map(|_| bus.uart.input.pop_front())
-                            .collect()
-                    };
+                    // Pop the bytes first (no bus guard is held
+                    // across the guest-memory write below).
+                    let input: Vec<u8> =
+                        (0..len).filter_map(|_| cpu.bus.inner().uart_pop_input()).collect();
                     let mut n = 0usize;
                     for (i, b) in input.iter().enumerate() {
                         if cpu.bus.write_u8(addr.wrapping_add(i as u64), *b).is_ok() {
@@ -139,7 +134,7 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                 2 => {
                     // Console write byte: a0 = byte.
                     let b = cpu.reg(10) as u8;
-                    cpu.bus.inner().borrow_mut().uart.push_output(b);
+                    cpu.bus.inner().uart_push_output(b);
                     cpu.set_reg(10, 0);
                     cpu.set_reg(11, 0);
                     true
@@ -160,7 +155,7 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                 // retake.
                 let v = cpu.reg(10);
                 let hart = cpu.hart_id;
-                cpu.bus.inner().borrow_mut().clint.set_mtimecmp(hart, v);
+                cpu.bus.inner().clint().set_mtimecmp(hart, v);
                 cpu.set_interrupt_pending(MIP_STIP, false);
                 cpu.set_reg(10, 0);
                 cpu.set_reg(11, 0);
@@ -219,23 +214,23 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
             match a6 {
                 0 => {
                     // hart_start: a0 = hartid, a1 = start_addr,
-                    // a2 = opaque. Compute the result inside a
-                    // scoped bus borrow, then report it — the
-                    // borrow guard cannot be alive across set_reg.
+                    // a2 = opaque. The state change and the
+                    // request write are one atomic step inside
+                    // `queue_hart_start`; the pre-checks only
+                    // choose the error code.
                     let target = cpu.reg(10) as usize;
                     let start_addr = cpu.reg(11);
                     let opaque = cpu.reg(12);
-                    let result = {
-                        let mut bus = cpu.bus.inner().borrow_mut();
-                        if target >= bus.hart_count() {
-                            SBI_ERR_NOT_SUPPORTED as u64
-                        } else if bus.hart_states[target] == HartState::Started {
-                            SBI_ERR_ALREADY_STARTED as u64
-                        } else {
-                            bus.hart_states[target] = HartState::Started;
-                            bus.hart_start_reqs[target] = Some((start_addr, opaque));
-                            0
-                        }
+                    let bus = cpu.bus.inner();
+                    let result = if target >= bus.hart_count() {
+                        SBI_ERR_NOT_SUPPORTED as u64
+                    } else if bus.hart_state(target) == HartState::Started {
+                        SBI_ERR_ALREADY_STARTED as u64
+                    } else if bus.queue_hart_start(target, start_addr, opaque) {
+                        0
+                    } else {
+                        // Raced with another hart starting it.
+                        SBI_ERR_ALREADY_STARTED as u64
                     };
                     cpu.set_reg(10, result);
                     cpu.set_reg(11, 0);
@@ -244,7 +239,7 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                 1 => {
                     // hart_stop: the calling hart stops itself.
                     let me = cpu.hart_id;
-                    cpu.bus.inner().borrow_mut().hart_states[me] = HartState::Stopped;
+                    cpu.bus.inner().stop_hart(me);
                     cpu.set_reg(10, 0);
                     cpu.set_reg(11, 0);
                     true
@@ -252,15 +247,13 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                 2 => {
                     // hart_get_status: 0 = started, 1 = stopped.
                     let target = cpu.reg(10) as usize;
-                    let result = {
-                        let bus = cpu.bus.inner().borrow();
-                        if target >= bus.hart_count() {
-                            SBI_ERR_NOT_SUPPORTED as u64
-                        } else {
-                            match bus.hart_states[target] {
-                                HartState::Started => 0,
-                                HartState::Stopped => 1,
-                            }
+                    let bus = cpu.bus.inner();
+                    let result = if target >= bus.hart_count() {
+                        SBI_ERR_NOT_SUPPORTED as u64
+                    } else {
+                        match bus.hart_state(target) {
+                            HartState::Started => 0,
+                            HartState::Stopped => 1,
                         }
                     };
                     cpu.set_reg(10, result);
@@ -286,18 +279,18 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                 let mask = cpu.reg(10);
                 let base = cpu.reg(11) as usize;
                 {
-                    let mut bus = cpu.bus.inner().borrow_mut();
+                    let bus = cpu.bus.inner();
                     let n = bus.hart_count();
                     if mask == u64::MAX {
                         for h in 0..n {
-                            bus.clint.set_msip(h, true);
+                            bus.clint().set_msip(h, true);
                         }
                     } else {
                         for i in 0..64 {
                             if (mask >> i) & 1 == 1 {
                                 let h = base + i;
                                 if h < n {
-                                    bus.clint.set_msip(h, true);
+                                    bus.clint().set_msip(h, true);
                                 }
                             }
                         }
@@ -332,7 +325,7 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bus::SystemBus;
+    use crate::bus::SharedBus;
     use crate::{RAM_BASE, RAM_SIZE_DEFAULT};
     use rv_core::{PrivilegeMode, Sv39Memory};
 
@@ -341,10 +334,7 @@ mod tests {
     }
 
     fn test_cpu_harts(n: usize) -> SystemCpu {
-        let mut cpu = SystemCpu::new(Sv39Memory::new(SharedBus::new(SystemBus::with_harts(
-            RAM_SIZE_DEFAULT,
-            n,
-        ))));
+        let mut cpu = SystemCpu::new(Sv39Memory::new(SharedBus::with_harts(RAM_SIZE_DEFAULT, n)));
         cpu.privilege = PrivilegeMode::Supervisor;
         cpu
     }
@@ -364,14 +354,14 @@ mod tests {
         assert!(handle_sbi(&mut cpu));
         sbi_call(&mut cpu, SBI_LEGACY_PUTCHAR, 0, b'i' as u64, 0);
         assert!(handle_sbi(&mut cpu));
-        assert_eq!(cpu.bus.inner().borrow().uart.output, b"Hi");
+        assert_eq!(cpu.bus.inner().uart_output(), b"Hi");
         assert_eq!(cpu.reg(10), 0);
     }
 
     #[test]
     fn legacy_getchar_pops_input_or_minus_one() {
         let mut cpu = test_cpu();
-        cpu.bus.inner().borrow_mut().uart.push_input(b'x');
+        cpu.bus.inner().push_input(b'x');
         sbi_call(&mut cpu, SBI_LEGACY_GETCHAR, 0, 0, 0);
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), b'x' as u64);
@@ -384,32 +374,28 @@ mod tests {
     fn dbcn_write_reads_guest_memory() {
         let mut cpu = test_cpu();
         let msg = b"dbcn: hello\r\n";
-        assert!(cpu
-            .bus
-            .inner()
-            .borrow_mut()
-            .write_ram(RAM_BASE + 0x1000, msg));
+        assert!(cpu.bus.inner().write_ram(RAM_BASE + 0x1000, msg));
         sbi_call(&mut cpu, SBI_DBCN, 0, RAM_BASE + 0x1000, msg.len() as u64);
         assert!(handle_sbi(&mut cpu));
-        assert_eq!(cpu.bus.inner().borrow().uart.output, msg);
+        assert_eq!(cpu.bus.inner().uart_output(), msg);
         assert_eq!(cpu.reg(10), msg.len() as u64); // bytes written
         assert_eq!(cpu.reg(11), 0);
         // Write byte.
         sbi_call(&mut cpu, SBI_DBCN, 2, b'!' as u64, 0);
         assert!(handle_sbi(&mut cpu));
-        assert_eq!(cpu.bus.inner().borrow().uart.output[msg.len()], b'!');
+        assert_eq!(cpu.bus.inner().uart_output()[msg.len()], b'!');
         assert_eq!(cpu.reg(10), 0);
     }
 
     #[test]
     fn dbcn_read_fills_guest_memory_from_input() {
         let mut cpu = test_cpu();
-        cpu.bus.inner().borrow_mut().uart.push_input_str("ab");
+        cpu.bus.inner().uart_push_input_str("ab");
         sbi_call(&mut cpu, SBI_DBCN, 1, RAM_BASE + 0x2000, 4);
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), 2); // only 2 bytes waited
-        assert_eq!(cpu.bus.inner().borrow().ram[0x2000], b'a');
-        assert_eq!(cpu.bus.inner().borrow().ram[0x2001], b'b');
+        assert_eq!(cpu.bus.inner().ram_snapshot(RAM_BASE + 0x2000, 1).unwrap()[0], b'a');
+        assert_eq!(cpu.bus.inner().ram_snapshot(RAM_BASE + 0x2001, 1).unwrap()[0], b'b');
     }
 
     #[test]
@@ -417,7 +403,7 @@ mod tests {
         let mut cpu = test_cpu();
         sbi_call(&mut cpu, SBI_TIME, 0, 0x1234_5678, 0);
         assert!(handle_sbi(&mut cpu));
-        assert_eq!(cpu.bus.inner().borrow().clint.mtimecmp(0), 0x1234_5678);
+        assert_eq!(cpu.bus.inner().mtimecmp(0), 0x1234_5678);
         assert_eq!(cpu.reg(10), 0);
         // Unknown TIME fid -> -2.
         sbi_call(&mut cpu, SBI_TIME, 1, 0, 0);
@@ -432,9 +418,9 @@ mod tests {
         cpu.hart_id = 1;
         sbi_call(&mut cpu, SBI_TIME, 0, 0xabcd, 0);
         assert!(handle_sbi(&mut cpu));
-        let bus = cpu.bus.inner().borrow();
-        assert_eq!(bus.clint.mtimecmp(1), 0xabcd);
-        assert_eq!(bus.clint.mtimecmp(0), u64::MAX);
+        let bus = cpu.bus.inner();
+        assert_eq!(bus.mtimecmp(1), 0xabcd);
+        assert_eq!(bus.mtimecmp(0), u64::MAX);
     }
 
     #[test]
@@ -502,9 +488,9 @@ mod tests {
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), 0);
         {
-            let bus = cpu.bus.inner().borrow();
-            assert_eq!(bus.hart_states[1], HartState::Started);
-            assert_eq!(bus.hart_start_reqs[1], Some((0x8020_0000, 0x8700_0000)));
+            let bus = cpu.bus.inner();
+            assert_eq!(bus.hart_state(1), HartState::Started);
+            assert_eq!(bus.take_hart_start_req(1), Some((0x8020_0000, 0x8700_0000)));
         }
         // Starting it again: already started (-5).
         sbi_call(&mut cpu, SBI_HSM, 0, 1, 0x8020_0000);
@@ -527,30 +513,28 @@ mod tests {
         sbi_call(&mut cpu, SBI_IPI, 0, 1 << 2, 0);
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), 0);
-        let bus = cpu.bus.inner().borrow();
-        assert_eq!(bus.clint.msip(0), 0);
-        assert_eq!(bus.clint.msip(1), 0);
-        assert_eq!(bus.clint.msip(2), 1);
-        assert_eq!(bus.clint.msip(3), 0);
-        drop(bus);
+        let bus = cpu.bus.inner();
+        assert_eq!(bus.clint().msip(0), 0);
+        assert_eq!(bus.clint().msip(1), 0);
+        assert_eq!(bus.clint().msip(2), 1);
+        assert_eq!(bus.clint().msip(3), 0);
         // Mask all-ones targets every hart.
         sbi_call(&mut cpu, SBI_IPI, 0, u64::MAX, 0);
         assert!(handle_sbi(&mut cpu));
-        let bus = cpu.bus.inner().borrow();
-        assert_eq!(bus.clint.msip(0), 1);
-        assert_eq!(bus.clint.msip(1), 1);
-        assert_eq!(bus.clint.msip(2), 1);
-        assert_eq!(bus.clint.msip(3), 1);
-        drop(bus);
+        let bus = cpu.bus.inner();
+        assert_eq!(bus.clint().msip(0), 1);
+        assert_eq!(bus.clint().msip(1), 1);
+        assert_eq!(bus.clint().msip(2), 1);
+        assert_eq!(bus.clint().msip(3), 1);
         // Mask with base: mask bit 0, base 3 -> hart 3 only.
-        cpu.bus.inner().borrow_mut().clint.clear_all_msip();
+        cpu.bus.inner().clint().clear_all_msip();
         sbi_call(&mut cpu, SBI_IPI, 0, 1, 3);
         assert!(handle_sbi(&mut cpu));
-        let bus = cpu.bus.inner().borrow();
-        assert_eq!(bus.clint.msip(0), 0);
-        assert_eq!(bus.clint.msip(1), 0);
-        assert_eq!(bus.clint.msip(2), 0);
-        assert_eq!(bus.clint.msip(3), 1);
+        let bus = cpu.bus.inner();
+        assert_eq!(bus.clint().msip(0), 0);
+        assert_eq!(bus.clint().msip(1), 0);
+        assert_eq!(bus.clint().msip(2), 0);
+        assert_eq!(bus.clint().msip(3), 1);
     }
 
     #[test]
@@ -562,6 +546,6 @@ mod tests {
             .raw_write(rv_core::CSR_MSTATUS, 3 << rv_core::MSTATUS_MPP_SHIFT);
         sbi_call(&mut cpu, SBI_LEGACY_PUTCHAR, 0, b'A' as u64, 0);
         assert!(!handle_sbi(&mut cpu));
-        assert!(cpu.bus.inner().borrow().uart.output.is_empty());
+        assert!(cpu.bus.inner().uart_output().is_empty());
     }
 }

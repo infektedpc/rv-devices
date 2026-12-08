@@ -101,6 +101,13 @@ impl Plic {
         0
     }
 
+    /// Is `offset` a claim/complete register address? A read there
+    /// claims (and clears) the pending source — a state mutation
+    /// the bus tracks via its PLIC generation counter.
+    pub fn is_claim_offset(offset: u64) -> bool {
+        matches!(Self::context_at(offset), Some((_, 4)))
+    }
+
     /// Decode a per-context register `offset` to (context id,
     /// kind): kind 0 = enable/threshold register, 4 = claim/
     /// complete register. None when the offset is not a

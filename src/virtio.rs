@@ -31,15 +31,20 @@
 //! Virtio-blk implements read (T_IN), write (T_OUT) and flush,
 //! 512-byte sectors, backed by a disk image held in host memory.
 //!
-//! The queue processors operate on guest RAM as a byte slice
-//! (`ram: &mut [u8]`); guest addresses in descriptors are physical
-//! addresses into that RAM.
+//! The queue processors operate on guest RAM through [`Ram`]
+//! (lock-free atomic RAM); guest addresses in descriptors are
+//! physical addresses into that RAM. Queue data is copied in/out
+//! through `Ram::read_slice` / `write_slice` — no borrowed slice
+//! of RAM is ever held, so the device lock is never held across a
+//! RAM access and hart threads never block on a queue drain.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
 
+use crate::bus::Ram;
+
 // ---------------------------------------------------------------------------
-// Split virtqueue helpers (operate on guest RAM as a byte slice)
+// Split virtqueue helpers (operate on guest RAM through [`Ram`])
 // ---------------------------------------------------------------------------
 
 pub const VIRTQ_DESC_F_NEXT: u16 = 1;
@@ -53,17 +58,19 @@ pub struct Desc {
     pub next: u16,
 }
 
-pub fn read_desc(ram: &[u8], table: u64, index: u16) -> Option<Desc> {
-    // `table` is a guest physical address; convert to a RAM offset.
-    let base = table.checked_sub(crate::RAM_BASE)? as usize;
-    let off = base.checked_add(index as u64 as usize * 16)?;
-    if off + 16 > ram.len() {
-        return None;
-    }
-    let addr = u64::from_le_bytes(ram[off..off + 8].try_into().ok()?);
-    let len = u32::from_le_bytes(ram[off + 8..off + 12].try_into().ok()?);
-    let flags = u16::from_le_bytes(ram[off + 12..off + 14].try_into().ok()?);
-    let next = u16::from_le_bytes(ram[off + 14..off + 16].try_into().ok()?);
+/// Read one 16-byte descriptor from the table at `table + idx*16`.
+/// RAM is the lock-free atomic RAM now, so the fields are read one
+/// at a time (a torn read of a descriptor the guest is rewriting
+/// concurrently is possible in principle; the guest only writes a
+/// descriptor before publishing it in the avail ring, so a torn
+/// read cannot name a buffer the device then acts on — the avail
+/// index is the publication point).
+fn read_desc(ram: &Ram, table: u64, idx: u16) -> Option<Desc> {
+    let base = table.checked_add(idx as u64 * 16)?;
+    let addr = ram.read_u64(base)?;
+    let len = ram.read_u32(base + 8)?;
+    let flags = ram.read_u16(base + 12)?;
+    let next = ram.read_u16(base + 14)?;
     Some(Desc {
         addr,
         len,
@@ -74,7 +81,7 @@ pub fn read_desc(ram: &[u8], table: u64, index: u16) -> Option<Desc> {
 
 /// Read a whole descriptor chain starting at `head`. Returns the list of
 /// (guest physical address, length, writable) buffers.
-pub fn read_chain(ram: &[u8], table: u64, head: u16) -> Option<Vec<(u64, u32, bool)>> {
+pub fn read_chain(ram: &Ram, table: u64, head: u16) -> Option<Vec<(u64, u32, bool)>> {
     let mut out = Vec::new();
     let mut idx = head;
     for _ in 0..64 {
@@ -86,22 +93,6 @@ pub fn read_chain(ram: &[u8], table: u64, head: u16) -> Option<Vec<(u64, u32, bo
         idx = d.next;
     }
     None
-}
-
-pub fn ram_slice(ram: &[u8], addr: u64, len: usize) -> Option<&[u8]> {
-    let off = addr.checked_sub(crate::RAM_BASE)? as usize;
-    if off + len > ram.len() {
-        return None;
-    }
-    Some(&ram[off..off + len])
-}
-
-pub fn ram_slice_mut(ram: &mut [u8], addr: u64, len: usize) -> Option<&mut [u8]> {
-    let off = addr.checked_sub(crate::RAM_BASE)? as usize;
-    if off + len > ram.len() {
-        return None;
-    }
-    Some(&mut ram[off..off + len])
 }
 
 /// Offset of the used ring inside a legacy queue block: the first
@@ -152,36 +143,27 @@ impl VirtQueue {
         }
     }
 
-    pub fn avail_idx(&self, ram: &[u8]) -> Option<u16> {
-        let off = self.avail_addr.checked_sub(crate::RAM_BASE)? as usize;
-        if off + 4 > ram.len() {
-            return None;
-        }
-        Some(u16::from_le_bytes([ram[off + 2], ram[off + 3]]))
+    pub fn avail_idx(&self, ram: &Ram) -> Option<u16> {
+        ram.read_u16(self.avail_addr.checked_add(2)?)
     }
 
-    pub fn avail_head(&self, ram: &[u8], index: u16) -> Option<u16> {
-        let off = self.avail_addr.checked_sub(crate::RAM_BASE)? as usize;
-        let at = off + 4 + (index as usize % self.num as usize) * 2;
-        if at + 2 > ram.len() {
-            return None;
-        }
-        Some(u16::from_le_bytes([ram[at], ram[at + 1]]))
+    pub fn avail_head(&self, ram: &Ram, index: u16) -> Option<u16> {
+        let at = self
+            .avail_addr
+            .checked_add(4 + (index as u64 % self.num as u64) * 2)?;
+        ram.read_u16(at)
     }
 
-    pub fn push_used(&mut self, ram: &mut [u8], id: u32, len: u32) {
-        let off = match self.used_addr.checked_sub(crate::RAM_BASE) {
-            Some(o) => o as usize,
-            None => return,
+    pub fn push_used(&mut self, ram: &Ram, id: u32, len: u32) {
+        let slot = 4 + (self.used_idx as u64 % self.num as u64) * 8;
+        let Some(base) = self.used_addr.checked_add(slot) else {
+            return;
         };
-        let slot = 4 + (self.used_idx as usize % self.num as usize) * 8;
-        if off + slot + 8 > ram.len() {
+        if !ram.write_u32(base, id) || !ram.write_u32(base + 4, len) {
             return;
         }
-        ram[off + slot..off + slot + 4].copy_from_slice(&id.to_le_bytes());
-        ram[off + slot + 4..off + slot + 8].copy_from_slice(&len.to_le_bytes());
         self.used_idx = self.used_idx.wrapping_add(1);
-        ram[off + 2..off + 4].copy_from_slice(&self.used_idx.to_le_bytes());
+        ram.write_u16(self.used_addr.checked_add(2).unwrap_or(0), self.used_idx);
     }
 }
 
@@ -737,7 +719,7 @@ impl VirtioInputState {
 // ---------------------------------------------------------------------------
 
 /// Process the virtio-blk request queue (queue 0).
-pub fn process_blk_queue(ram: &mut [u8], mmio: &mut VirtioMmio) {
+pub fn process_blk_queue(ram: &Ram, mmio: &mut VirtioMmio) {
     let Some(blk) = &mut mmio.blk else {
         return;
     };
@@ -766,7 +748,7 @@ pub fn process_blk_queue(ram: &mut [u8], mmio: &mut VirtioMmio) {
         let mut total_len = 0u32;
         if let Some((addr, len, writable)) = chain.first().copied() {
             if !writable && len >= 16 {
-                if let Some(hdr) = ram_slice(ram, addr, 16) {
+                if let Some(hdr) = ram.read_slice(addr, 16) {
                     let req_type = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
                     let sector = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
                     let byte_off = (sector * 512) as usize;
@@ -789,9 +771,7 @@ pub fn process_blk_queue(ram: &mut [u8], mmio: &mut VirtioMmio) {
                                     ok = false;
                                     break;
                                 }
-                                if let Some(dst) = ram_slice_mut(ram, *daddr, n) {
-                                    dst.copy_from_slice(&blk.disk[pos..pos + n]);
-                                } else {
+                                if !ram.write_slice(*daddr, &blk.disk[pos..pos + n]) {
                                     ok = false;
                                     break;
                                 }
@@ -806,11 +786,11 @@ pub fn process_blk_queue(ram: &mut [u8], mmio: &mut VirtioMmio) {
                                     continue;
                                 }
                                 let n = (*dlen) as usize;
-                                if let Some(src) = ram_slice(ram, *daddr, n) {
+                                if let Some(src) = ram.read_slice(*daddr, n) {
                                     if pos + n > blk.disk.len() {
                                         blk.disk.resize(pos + n, 0);
                                     }
-                                    blk.disk[pos..pos + n].copy_from_slice(src);
+                                    blk.disk[pos..pos + n].copy_from_slice(&src);
                                 } else {
                                     ok = false;
                                     break;
@@ -825,9 +805,7 @@ pub fn process_blk_queue(ram: &mut [u8], mmio: &mut VirtioMmio) {
                         }
                     }
                     if let Some((saddr, _slen, _)) = status_buf {
-                        if let Some(dst) = ram_slice_mut(ram, saddr, 1) {
-                            dst[0] = if ok { 0 } else { 1 };
-                        }
+                        ram.store_u8(saddr, if ok { 0 } else { 1 });
                     }
                     // The used length is the bytes the device *wrote*
                     // into the chain (spec §2.6.8): the
@@ -863,7 +841,7 @@ pub fn process_blk_queue(ram: &mut [u8], mmio: &mut VirtioMmio) {
 }
 
 /// Process the virtio-gpu control queue (queue 0).
-pub fn process_gpu_queue(ram: &mut [u8], mmio: &mut VirtioMmio) {
+pub fn process_gpu_queue(ram: &Ram, mmio: &mut VirtioMmio) {
     // Take the GPU state out briefly so we can use it while also
     // accessing the queue through mmio.
     let Some(mut gpu) = mmio.gpu.take() else {
@@ -897,10 +875,7 @@ pub fn process_gpu_queue(ram: &mut [u8], mmio: &mut VirtioMmio) {
         let mut total_len = 0u32;
         if let Some((addr, len, writable)) = chain.first().copied() {
             if !writable && len >= 24 {
-                let hdr = match ram_slice(ram, addr, 24) {
-                    Some(h) => h.to_vec(),
-                    None => Vec::new(),
-                };
+                let hdr = ram.read_slice(addr, 24).unwrap_or_default();
                 if hdr.len() == 24 {
                     let cmd = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
                     let flags = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
@@ -927,15 +902,13 @@ pub fn process_gpu_queue(ram: &mut [u8], mmio: &mut VirtioMmio) {
     mmio.gpu = Some(gpu);
 }
 
-fn gpu_resp(ram: &mut [u8], resp: Option<(u64, u32, bool)>, resp_type: u32) -> u32 {
+fn gpu_resp(ram: &Ram, resp: Option<(u64, u32, bool)>, resp_type: u32) -> u32 {
     if let Some((addr, len, _)) = resp {
         if len as usize >= 24 {
-            if let Some(dst) = ram_slice_mut(ram, addr, 24) {
-                dst[0..4].copy_from_slice(&resp_type.to_le_bytes());
-                // flags, fence_id, ctx_id, ring_idx, padding = 0
-                for b in dst.iter_mut().take(24).skip(4) {
-                    *b = 0;
-                }
+            let mut buf = [0u8; 24];
+            buf[0..4].copy_from_slice(&resp_type.to_le_bytes());
+            // flags, fence_id, ctx_id, ring_idx, padding = 0
+            if ram.write_slice(addr, &buf) {
                 return 24;
             }
         }
@@ -945,7 +918,7 @@ fn gpu_resp(ram: &mut [u8], resp: Option<(u64, u32, bool)>, resp_type: u32) -> u
 
 fn handle_gpu_cmd(
     gpu: &mut VirtioGpuState,
-    ram: &mut [u8],
+    ram: &Ram,
     chain: &[(u64, u32, bool)],
     cmd: u32,
     resp: Option<(u64, u32, bool)>,
@@ -954,8 +927,8 @@ fn handle_gpu_cmd(
     let read_cmd_bytes = |off: usize, n: usize| -> Vec<u8> {
         if let Some((addr, len, _)) = first {
             if (len as usize) >= off + n {
-                if let Some(s) = ram_slice(ram, addr + off as u64, n) {
-                    return s.to_vec();
+                if let Some(s) = ram.read_slice(addr + off as u64, n) {
+                    return s;
                 }
             }
         }
@@ -972,16 +945,14 @@ fn handle_gpu_cmd(
             // 32 and requires all 416 used bytes.)
             if let Some((addr, len, _)) = resp {
                 if len as usize >= 416 {
-                    if let Some(dst) = ram_slice_mut(ram, addr, 416) {
-                        for b in dst.iter_mut() {
-                            *b = 0;
-                        }
-                        dst[0..4].copy_from_slice(&VIRTIO_GPU_RESP_OK_DISPLAY_INFO.to_le_bytes());
-                        dst[24..28].copy_from_slice(&1u32.to_le_bytes()); // num_scanouts
-                                                                          // Entry 0 at 32: rect x=0, y=0, w, h; enabled.
-                        dst[40..44].copy_from_slice(&gpu.scanout_width.to_le_bytes());
-                        dst[44..48].copy_from_slice(&gpu.scanout_height.to_le_bytes());
-                        dst[48..52].copy_from_slice(&1u32.to_le_bytes()); // enabled
+                    let mut dst = [0u8; 416];
+                    dst[0..4].copy_from_slice(&VIRTIO_GPU_RESP_OK_DISPLAY_INFO.to_le_bytes());
+                    dst[24..28].copy_from_slice(&1u32.to_le_bytes()); // num_scanouts
+                    // Entry 0 at 32: rect x=0, y=0, w, h; enabled.
+                    dst[40..44].copy_from_slice(&gpu.scanout_width.to_le_bytes());
+                    dst[44..48].copy_from_slice(&gpu.scanout_height.to_le_bytes());
+                    dst[48..52].copy_from_slice(&1u32.to_le_bytes()); // enabled
+                    if ram.write_slice(addr, &dst) {
                         return 416;
                     }
                 }
@@ -1045,7 +1016,7 @@ fn handle_gpu_cmd(
                 if let Some((addr, _, _)) = chain.get(1).copied() {
                     for i in 0..nr {
                         let off = addr + (i as u64) * 16;
-                        if let Some(e) = ram_slice(ram, off, 16) {
+                        if let Some(e) = ram.read_slice(off, 16) {
                             let a = u64::from_le_bytes(e[0..8].try_into().unwrap());
                             let l = u32::from_le_bytes(e[8..12].try_into().unwrap());
                             entries.push((a, l));
@@ -1085,7 +1056,7 @@ fn handle_gpu_cmd(
                     let mut pixels = res.pixels.clone();
                     let mut src_pos = 0usize;
                     for (addr, len) in &res.backing {
-                        if let Some(src) = ram_slice(ram, *addr, *len as usize) {
+                        if let Some(src) = ram.read_slice(*addr, *len as usize) {
                             let n = (*len as usize).min(pixels.len().saturating_sub(src_pos));
                             pixels[src_pos..src_pos + n].copy_from_slice(&src[..n]);
                             src_pos += n;
@@ -1136,7 +1107,7 @@ fn handle_gpu_cmd(
 
 /// Deliver pending virtio-input events to the guest's event queue (queue 0).
 /// Returns the number of events delivered.
-pub fn process_input_queue(ram: &mut [u8], mmio: &mut VirtioMmio) -> usize {
+pub fn process_input_queue(ram: &Ram, mmio: &mut VirtioMmio) -> usize {
     let Some(input) = &mut mmio.input else {
         return 0;
     };
@@ -1170,8 +1141,7 @@ pub fn process_input_queue(ram: &mut [u8], mmio: &mut VirtioMmio) -> usize {
         for (addr, len, writable) in &chain {
             if *writable && *len >= 8 {
                 if let Some(ev) = input.pending.pop_front() {
-                    if let Some(dst) = ram_slice_mut(ram, *addr, 8) {
-                        dst.copy_from_slice(&ev.to_bytes());
+                    if ram.write_slice(*addr, &ev.to_bytes()) {
                         wrote = true;
                         delivered += 1;
                     }
@@ -1196,7 +1166,7 @@ mod tests {
     /// A small RAM arena for queue tests, with helpers to lay out a
     /// descriptor table / avail ring / used ring and a one-buffer chain.
     struct QueueHarness {
-        ram: Vec<u8>,
+        ram: Ram,
         mmio: VirtioMmio,
         /// Next avail-ring index to publish (each submitted command
         /// must use a fresh index, or the device sees nothing new).
@@ -1216,7 +1186,7 @@ mod tests {
             mmio.queues[0].used_addr = crate::RAM_BASE + 0x3000;
             mmio.queues[0].ready = true;
             Self {
-                ram: vec![0; 0x10000],
+                ram: Ram::new(0x10000),
                 mmio,
                 avail_next: 0,
                 desc_base: crate::RAM_BASE + 0x1000,
@@ -1242,8 +1212,19 @@ mod tests {
             self.used_base = block + legacy_used_offset(num) as u64;
         }
 
-        fn off(pa: u64) -> usize {
-            (pa - crate::RAM_BASE) as usize
+        /// Write bytes into guest RAM at a physical address.
+        fn poke(&mut self, pa: u64, data: &[u8]) {
+            assert!(self.ram.write_slice(pa, data));
+        }
+
+        /// Copy bytes out of guest RAM at a physical address.
+        fn peek(&self, pa: u64, len: usize) -> Vec<u8> {
+            self.ram.read_slice(pa, len).unwrap()
+        }
+
+        /// One byte out of guest RAM at a physical address.
+        fn peek_u8(&self, pa: u64) -> u8 {
+            self.ram.load_u8(pa).unwrap()
         }
 
         /// Publish `head` as the next available descriptor.
@@ -1254,32 +1235,31 @@ mod tests {
         }
 
         fn set_desc(&mut self, idx: u16, addr: u64, len: u32, flags: u16, next: u16) {
-            let off = Self::off(self.desc_base) + idx as usize * 16;
-            self.ram[off..off + 8].copy_from_slice(&addr.to_le_bytes());
-            self.ram[off + 8..off + 12].copy_from_slice(&len.to_le_bytes());
-            self.ram[off + 12..off + 14].copy_from_slice(&flags.to_le_bytes());
-            self.ram[off + 14..off + 16].copy_from_slice(&next.to_le_bytes());
+            let base = self.desc_base + idx as u64 * 16;
+            assert!(self.ram.write_u64(base, addr));
+            assert!(self.ram.write_u32(base + 8, len));
+            assert!(self.ram.write_u16(base + 12, flags));
+            assert!(self.ram.write_u16(base + 14, next));
         }
 
         fn set_avail(&mut self, idx: u16, head: u16) {
             // avail ring: flags u16, idx u16, ring[] u16.
-            let off = Self::off(self.avail_base);
-            self.ram[off + 2..off + 4].copy_from_slice(&(idx + 1).to_le_bytes());
-            self.ram[off + 4 + (idx as usize % 256) * 2..off + 6 + (idx as usize % 256) * 2]
-                .copy_from_slice(&head.to_le_bytes());
+            assert!(self.ram.write_u16(self.avail_base + 2, idx + 1));
+            assert!(self
+                .ram
+                .write_u16(self.avail_base + 4 + (idx as u64 % 256) * 2, head));
         }
 
         fn used_entry(&self, slot: usize) -> (u32, u32) {
-            let off = Self::off(self.used_base) + 4 + slot * 8;
+            let base = self.used_base + 4 + slot as u64 * 8;
             (
-                u32::from_le_bytes(self.ram[off..off + 4].try_into().unwrap()),
-                u32::from_le_bytes(self.ram[off + 4..off + 8].try_into().unwrap()),
+                self.ram.read_u32(base).unwrap(),
+                self.ram.read_u32(base + 4).unwrap(),
             )
         }
 
         fn used_idx(&self) -> u16 {
-            let off = Self::off(self.used_base);
-            u16::from_le_bytes([self.ram[off + 2], self.ram[off + 3]])
+            self.ram.read_u16(self.used_base + 2).unwrap()
         }
     }
 
@@ -1388,7 +1368,7 @@ mod tests {
         let hdr = BUF;
         let data = BUF + 0x100;
         let status = BUF + 0x300;
-        h.ram[QueueHarness::off(hdr)..QueueHarness::off(hdr) + 16].copy_from_slice(&{
+        h.poke(hdr, &{
             let mut b = [0u8; 16];
             b[0..4].copy_from_slice(&0u32.to_le_bytes());
             b[8..16].copy_from_slice(&2u64.to_le_bytes());
@@ -1398,10 +1378,10 @@ mod tests {
         h.set_desc(1, data, 512, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT, 2);
         h.set_desc(2, status, 1, VIRTQ_DESC_F_WRITE, 0);
         h.submit(0);
-        process_blk_queue(&mut h.ram, &mut h.mmio);
-        assert_eq!(h.ram[QueueHarness::off(status)], 0); // status OK
+        process_blk_queue(&h.ram, &mut h.mmio);
+        assert_eq!(h.peek_u8(status), 0); // status OK
         assert!(
-            h.ram[QueueHarness::off(data)..QueueHarness::off(data) + 512]
+            h.peek(data, 512)
                 .iter()
                 .all(|&b| b == 0xaa)
         );
@@ -1417,13 +1397,9 @@ mod tests {
         let hdr2 = BUF + 0x400;
         let data2 = BUF + 0x500;
         let status2 = BUF + 0x700;
-        for (i, b) in h.ram[QueueHarness::off(data2)..QueueHarness::off(data2) + 512]
-            .iter_mut()
-            .enumerate()
-        {
-            *b = (i & 0xff) as u8;
-        }
-        h.ram[QueueHarness::off(hdr2)..QueueHarness::off(hdr2) + 16].copy_from_slice(&{
+        let pattern: Vec<u8> = (0..512).map(|i| (i & 0xff) as u8).collect();
+        h.poke(data2, &pattern);
+        h.poke(hdr2, &{
             let mut b = [0u8; 16];
             b[0..4].copy_from_slice(&1u32.to_le_bytes());
             b[8..16].copy_from_slice(&1u64.to_le_bytes());
@@ -1433,8 +1409,8 @@ mod tests {
         h.set_desc(4, data2, 512, VIRTQ_DESC_F_NEXT, 5);
         h.set_desc(5, status2, 1, VIRTQ_DESC_F_WRITE, 0);
         h.submit(3);
-        process_blk_queue(&mut h.ram, &mut h.mmio);
-        assert_eq!(h.ram[QueueHarness::off(status2)], 0);
+        process_blk_queue(&h.ram, &mut h.mmio);
+        assert_eq!(h.peek_u8(status2), 0);
         let disk = &h.mmio.blk.as_ref().unwrap().disk;
         assert_eq!(disk[512], 0);
         assert_eq!(disk[512 + 511], 255);
@@ -1450,7 +1426,7 @@ mod tests {
         let hdr = BUF;
         let data = BUF + 0x100;
         let status = BUF + 0x300;
-        h.ram[QueueHarness::off(hdr)..QueueHarness::off(hdr) + 16].copy_from_slice(&{
+        h.poke(hdr, &{
             let mut b = [0u8; 16];
             b[0..4].copy_from_slice(&0u32.to_le_bytes());
             b[8..16].copy_from_slice(&5u64.to_le_bytes()); // sector 5: past end
@@ -1460,8 +1436,8 @@ mod tests {
         h.set_desc(1, data, 512, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT, 2);
         h.set_desc(2, status, 1, VIRTQ_DESC_F_WRITE, 0);
         h.submit(0);
-        process_blk_queue(&mut h.ram, &mut h.mmio);
-        assert_eq!(h.ram[QueueHarness::off(status)], 1);
+        process_blk_queue(&h.ram, &mut h.mmio);
+        assert_eq!(h.peek_u8(status), 1);
     }
 
     /// Build a GPU command chain: desc 0 = request buffer, desc 1 =
@@ -1469,8 +1445,7 @@ mod tests {
     fn gpu_cmd(h: &mut QueueHarness, req: &[u8], resp_len: u32) -> u64 {
         let req_addr = BUF;
         let resp_addr = BUF + 0x1000;
-        h.ram[QueueHarness::off(req_addr)..QueueHarness::off(req_addr) + req.len()]
-            .copy_from_slice(req);
+        h.poke(req_addr, req);
         h.set_desc(0, req_addr, req.len() as u32, VIRTQ_DESC_F_NEXT, 1);
         h.set_desc(1, resp_addr, resp_len, VIRTQ_DESC_F_WRITE, 0);
         h.submit(0);
@@ -1493,10 +1468,10 @@ mod tests {
         req.extend_from_slice(&4u32.to_le_bytes());
         req.extend_from_slice(&2u32.to_le_bytes());
         let resp = gpu_cmd(&mut h, &req, 24);
-        process_gpu_queue(&mut h.ram, &mut h.mmio);
+        process_gpu_queue(&h.ram, &mut h.mmio);
         assert_eq!(
             u32::from_le_bytes(
-                h.ram[QueueHarness::off(resp)..QueueHarness::off(resp) + 4]
+                h.peek(resp, 4)
                     .try_into()
                     .unwrap()
             ),
@@ -1513,10 +1488,10 @@ mod tests {
         req.extend_from_slice(&0u32.to_le_bytes()); // scanout id
         req.extend_from_slice(&7u32.to_le_bytes()); // resource id
         let resp = gpu_cmd(&mut h, &req, 24);
-        process_gpu_queue(&mut h.ram, &mut h.mmio);
+        process_gpu_queue(&h.ram, &mut h.mmio);
         assert_eq!(
             u32::from_le_bytes(
-                h.ram[QueueHarness::off(resp)..QueueHarness::off(resp) + 4]
+                h.peek(resp, 4)
                     .try_into()
                     .unwrap()
             ),
@@ -1529,33 +1504,26 @@ mod tests {
 
         // ATTACH_BACKING: resource 7, 1 entry -> a 4x2x4 = 32-byte page.
         let backing = BUF + 0x2000;
-        for (i, b) in h.ram[QueueHarness::off(backing)..QueueHarness::off(backing) + 32]
-            .iter_mut()
-            .enumerate()
-        {
-            *b = (i + 1) as u8;
-        }
+        let pattern: Vec<u8> = (0..32).map(|i| (i + 1) as u8).collect();
+        h.poke(backing, &pattern);
         let entries = BUF + 0x3000;
-        h.ram[QueueHarness::off(entries)..QueueHarness::off(entries) + 8]
-            .copy_from_slice(&backing.to_le_bytes());
-        h.ram[QueueHarness::off(entries) + 8..QueueHarness::off(entries) + 12]
-            .copy_from_slice(&32u32.to_le_bytes());
+        h.poke(entries, &backing.to_le_bytes());
+        h.poke(entries + 8, &32u32.to_le_bytes());
         let mut req = gpu_hdr(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING).to_vec();
         req.extend_from_slice(&7u32.to_le_bytes());
         req.extend_from_slice(&1u32.to_le_bytes());
         // Second descriptor: the entries array.
         let req_addr = BUF;
-        h.ram[QueueHarness::off(req_addr)..QueueHarness::off(req_addr) + req.len()]
-            .copy_from_slice(&req);
+        h.poke(req_addr, &req);
         h.set_desc(0, req_addr, req.len() as u32, VIRTQ_DESC_F_NEXT, 1);
         h.set_desc(1, entries, 16, VIRTQ_DESC_F_NEXT, 2);
         let resp_addr = BUF + 0x1000;
         h.set_desc(2, resp_addr, 24, VIRTQ_DESC_F_WRITE, 0);
         h.submit(0);
-        process_gpu_queue(&mut h.ram, &mut h.mmio);
+        process_gpu_queue(&h.ram, &mut h.mmio);
         assert_eq!(
             u32::from_le_bytes(
-                h.ram[QueueHarness::off(resp_addr)..QueueHarness::off(resp_addr) + 4]
+                h.peek(resp_addr, 4)
                     .try_into()
                     .unwrap()
             ),
@@ -1572,10 +1540,10 @@ mod tests {
         req.extend_from_slice(&7u32.to_le_bytes()); // resource id
         req.extend_from_slice(&0u32.to_le_bytes()); // padding
         let resp = gpu_cmd(&mut h, &req, 24);
-        process_gpu_queue(&mut h.ram, &mut h.mmio);
+        process_gpu_queue(&h.ram, &mut h.mmio);
         assert_eq!(
             u32::from_le_bytes(
-                h.ram[QueueHarness::off(resp)..QueueHarness::off(resp) + 4]
+                h.peek(resp, 4)
                     .try_into()
                     .unwrap()
             ),
@@ -1593,16 +1561,16 @@ mod tests {
         // header + num_scanouts + flags + 16 entries of 24).
         let req = gpu_hdr(VIRTIO_GPU_CMD_GET_DISPLAY_INFO).to_vec();
         let resp = gpu_cmd(&mut h, &req, 416);
-        process_gpu_queue(&mut h.ram, &mut h.mmio);
+        process_gpu_queue(&h.ram, &mut h.mmio);
         let rtype = u32::from_le_bytes(
-            h.ram[QueueHarness::off(resp)..QueueHarness::off(resp) + 4]
+            h.peek(resp, 4)
                 .try_into()
                 .unwrap(),
         );
         assert_eq!(rtype, VIRTIO_GPU_RESP_OK_DISPLAY_INFO);
         assert_eq!(
             u32::from_le_bytes(
-                h.ram[QueueHarness::off(resp) + 24..QueueHarness::off(resp) + 28]
+                h.peek(resp + 24, 4)
                     .try_into()
                     .unwrap()
             ),
@@ -1611,7 +1579,7 @@ mod tests {
         // Entry 0 at offset 32: rect x, y, w, h, enabled, flags.
         assert_eq!(
             u32::from_le_bytes(
-                h.ram[QueueHarness::off(resp) + 40..QueueHarness::off(resp) + 44]
+                h.peek(resp + 40, 4)
                     .try_into()
                     .unwrap()
             ),
@@ -1619,7 +1587,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(
-                h.ram[QueueHarness::off(resp) + 44..QueueHarness::off(resp) + 48]
+                h.peek(resp + 44, 4)
                     .try_into()
                     .unwrap()
             ),
@@ -1627,7 +1595,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(
-                h.ram[QueueHarness::off(resp) + 48..QueueHarness::off(resp) + 52]
+                h.peek(resp + 48, 4)
                     .try_into()
                     .unwrap()
             ),
@@ -1637,10 +1605,10 @@ mod tests {
                                             // An unknown / 3D command returns ERR_UNSPEC.
         let req = gpu_hdr(0x200).to_vec(); // VIRTIO_GPU_CMD_CTX_CREATE
         let resp = gpu_cmd(&mut h, &req, 24);
-        process_gpu_queue(&mut h.ram, &mut h.mmio);
+        process_gpu_queue(&h.ram, &mut h.mmio);
         assert_eq!(
             u32::from_le_bytes(
-                h.ram[QueueHarness::off(resp)..QueueHarness::off(resp) + 4]
+                h.peek(resp, 4)
                     .try_into()
                     .unwrap()
             ),
@@ -1664,16 +1632,15 @@ mod tests {
         h.set_desc(1, buf1, 8, VIRTQ_DESC_F_WRITE, 0);
         h.set_avail(0, 0);
         // avail idx must cover both buffers: two entries in the ring.
-        let off = QueueHarness::off(crate::RAM_BASE + 0x2000);
-        h.ram[off + 2..off + 4].copy_from_slice(&2u16.to_le_bytes());
-        h.ram[off + 6..off + 8].copy_from_slice(&1u16.to_le_bytes());
-        let n = process_input_queue(&mut h.ram, &mut h.mmio);
+        assert!(h.ram.write_u16(crate::RAM_BASE + 0x2002, 2));
+        assert!(h.ram.write_u16(crate::RAM_BASE + 0x2006, 1));
+        let n = process_input_queue(&h.ram, &mut h.mmio);
         assert_eq!(n, 2);
-        let ev0 = &h.ram[QueueHarness::off(buf0)..QueueHarness::off(buf0) + 8];
+        let ev0 = h.peek(buf0, 8);
         assert_eq!(u16::from_le_bytes([ev0[0], ev0[1]]), 1); // EV_KEY
         assert_eq!(u16::from_le_bytes([ev0[2], ev0[3]]), 30);
         assert_eq!(i32::from_le_bytes(ev0[4..8].try_into().unwrap()), 1);
-        let ev1 = &h.ram[QueueHarness::off(buf1)..QueueHarness::off(buf1) + 8];
+        let ev1 = h.peek(buf1, 8);
         assert_eq!(u16::from_le_bytes([ev1[2], ev1[3]]), 330); // BTN_TOUCH
         assert_eq!(h.used_idx(), 2);
         assert!(h.mmio.input.as_ref().unwrap().pending.is_empty());
@@ -1708,7 +1675,7 @@ mod tests {
         let hdr = crate::RAM_BASE + 0x8000;
         let data = hdr + 0x100;
         let status = hdr + 0x300;
-        h.ram[QueueHarness::off(hdr)..QueueHarness::off(hdr) + 16].copy_from_slice(&{
+        h.poke(hdr, &{
             let mut b = [0u8; 16];
             b[0..4].copy_from_slice(&0u32.to_le_bytes());
             b[8..16].copy_from_slice(&2u64.to_le_bytes());
@@ -1718,10 +1685,10 @@ mod tests {
         h.set_desc(1, data, 512, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT, 2);
         h.set_desc(2, status, 1, VIRTQ_DESC_F_WRITE, 0);
         h.submit(0);
-        process_blk_queue(&mut h.ram, &mut h.mmio);
-        assert_eq!(h.ram[QueueHarness::off(status)], 0); // status OK
+        process_blk_queue(&h.ram, &mut h.mmio);
+        assert_eq!(h.peek_u8(status), 0); // status OK
         assert!(
-            h.ram[QueueHarness::off(data)..QueueHarness::off(data) + 512]
+            h.peek(data, 512)
                 .iter()
                 .all(|&b| b == 0xaa)
         );
@@ -1753,7 +1720,7 @@ mod tests {
         let hdr = BUF;
         let data = BUF + 0x100;
         let status = BUF + 0x300;
-        h.ram[QueueHarness::off(hdr)..QueueHarness::off(hdr) + 16].copy_from_slice(&{
+        h.poke(hdr, &{
             let mut b = [0u8; 16];
             b[0..4].copy_from_slice(&0u32.to_le_bytes());
             b[8..16].copy_from_slice(&2u64.to_le_bytes());
@@ -1763,10 +1730,10 @@ mod tests {
         h.set_desc(1, data, 512, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT, 2);
         h.set_desc(2, status, 1, VIRTQ_DESC_F_WRITE, 0);
         h.submit(0);
-        process_blk_queue(&mut h.ram, &mut h.mmio);
-        assert_eq!(h.ram[QueueHarness::off(status)], 0);
+        process_blk_queue(&h.ram, &mut h.mmio);
+        assert_eq!(h.peek_u8(status), 0);
         assert!(
-            h.ram[QueueHarness::off(data)..QueueHarness::off(data) + 512]
+            h.peek(data, 512)
                 .iter()
                 .all(|&b| b == 0xaa)
         );
