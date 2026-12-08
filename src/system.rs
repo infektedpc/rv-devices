@@ -1108,7 +1108,7 @@ mod tests {
         assert_eq!(emu.cpu.pc, KERNEL_FLAT_LOAD);
         // OpenSBI-style handoff: S-mode, delegation, a0/a1.
         assert_eq!(emu.cpu.privilege, PrivilegeMode::Supervisor);
-        assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb149);
+        assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb159);
         assert_eq!(emu.cpu.csrs.raw(CSR_MIDELEG), 0x222);
         assert_eq!(emu.cpu.reg(10), 0); // a0 = hartid
         let dtb_addr = RAM_BASE + emu.ram_size - DTB_OFFSET_FROM_TOP;
@@ -1142,7 +1142,7 @@ mod tests {
             .expect("ELF kernel loads");
         assert_eq!(info.entry, RAM_BASE);
         assert_eq!(emu.cpu.privilege, PrivilegeMode::Supervisor);
-        assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb149);
+        assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb159);
         assert_eq!(emu.cpu.reg(10), 0);
         assert_eq!(
             emu.cpu.reg(11),
@@ -1255,7 +1255,7 @@ mod tests {
         }
         // S-mode handoff as usual.
         assert_eq!(emu.cpu.privilege, PrivilegeMode::Supervisor);
-        assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb149);
+        assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb159);
         assert_eq!(emu.cpu.reg(10), 0);
         assert_eq!(emu.cpu.reg(11), dtb_addr);
     }
@@ -1692,5 +1692,148 @@ mod tests {
         assert_eq!(emu.extra_cpus[0].pc, 0x8020_010c);
         assert_eq!(emu.cpu.pc, 0x8020_002c);
         assert_eq!(emu.hart_pcs(), vec![0x8020_002c, 0x8020_010c]);
+    }
+
+    /// Linux 7.4.0-rc6's virtio-mmio probe, driven end to end the
+    /// way the driver does it (round 8: the kernel panicked with
+    /// `VFS: Unable to mount root fs on unknown-block(254,0)` after
+    /// `EXT4-fs (vda): unable to read superblock`, error -5).
+    ///
+    /// Two gaps, both on the Linux path only — RustOS's driver
+    /// writes GuestPageSize AFTER its device reset, and polls the
+    /// used ring instead of waiting for a PLIC interrupt, so it
+    /// never hit either:
+    ///
+    /// 1. Linux writes GuestPageSize in `virtio_mmio_probe`,
+    ///    BEFORE `register_virtio_device` resets the device, and
+    ///    never writes it again. A device reset must therefore
+    ///    NOT wipe the guest page shift — QEMU's soft reset
+    ///    (`virtio_mmio_soft_reset`, the Status=0 path) doesn't
+    ///    touch it; only a full system reset does. Wiping it makes
+    ///    QueuePFN land at `PFN << 0` instead of the queue block,
+    ///    so the device never sees a request and the superblock
+    ///    read times out with EIO.
+    /// 2. A completed queue must raise the PLIC line for the slot
+    ///    (blk = irq 1), or Linux's `vm_interrupt` never runs and
+    ///    `virtblk_done` never completes the request — same EIO.
+    #[test]
+    fn linux_legacy_blk_sequence_reads_superblock_and_raises_irq() {
+        // 1 MiB patterned disk with an ext2 magic at the superblock.
+        let mut image = vec![0u8; 1024 * 1024];
+        for (i, b) in image.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        image[1080] = 0x53;
+        image[1081] = 0xef;
+        let mut emu = SystemEmulator::with_default_ram();
+        emu.load_disk(image.clone());
+        let base = crate::VIRTIO_BASE; // slot 0 = blk
+        let mut bus = emu.cpu.bus.inner().borrow_mut();
+        // Probe registers.
+        assert_eq!(
+            bus.read_u32(base).unwrap(),
+            crate::virtio::VIRTIO_MAGIC
+        );
+        assert_eq!(bus.read_u32(base + 0x004).unwrap(), 1); // version: legacy
+        assert_eq!(bus.read_u32(base + 0x008).unwrap(), 2); // blk
+        // Linux mmio probe writes GuestPageSize BEFORE the reset
+        // in register_virtio_device.
+        bus.write_u32(base + 0x028, 4096).unwrap();
+        bus.write_u32(base + 0x070, 0).unwrap(); // reset
+        bus.write_u32(base + 0x070, 1).unwrap(); // ACK
+        bus.write_u32(base + 0x070, 3).unwrap(); // ACK|DRIVER
+        // Feature negotiation, low bank then high bank.
+        bus.write_u32(base + 0x014, 0).unwrap();
+        let flo = bus.read_u32(base + 0x010).unwrap();
+        bus.write_u32(base + 0x014, 1).unwrap();
+        let fhi = bus.read_u32(base + 0x010).unwrap();
+        bus.write_u32(base + 0x024, 0).unwrap();
+        bus.write_u32(base + 0x020, flo).unwrap();
+        bus.write_u32(base + 0x024, 1).unwrap();
+        bus.write_u32(base + 0x020, fhi).unwrap();
+        bus.write_u32(base + 0x070, 11).unwrap(); // ACK|DRIVER|FEATURES_OK
+        assert_ne!(
+            bus.read_u32(base + 0x070).unwrap() & 8,
+            0,
+            "FEATURES_OK must stick"
+        );
+        // Queue setup (vm_setup_vq): sel, num_max, num, align, pfn.
+        bus.write_u32(base + 0x030, 0).unwrap();
+        assert_eq!(bus.read_u32(base + 0x034).unwrap(), 256);
+        let block = RAM_BASE + 0x10000;
+        bus.write_u32(base + 0x038, 128).unwrap();
+        bus.write_u32(base + 0x03c, 4096).unwrap();
+        bus.write_u32(base + 0x040, (block >> 12) as u32).unwrap();
+        bus.write_u32(base + 0x070, 15).unwrap(); // DRIVER_OK
+        // The QueuePFN must land at the block the driver allocated:
+        // PFN << guest_page_shift, with the shift surviving the
+        // device reset above.
+        assert_eq!(bus.virtio[0].queues[0].desc_addr, block);
+        assert_eq!(bus.virtio[0].queues[0].avail_addr, block + 128 * 16);
+        assert_eq!(
+            bus.virtio[0].queues[0].used_addr,
+            block + crate::virtio::legacy_used_offset(128) as u64
+        );
+        // Capacity via byte-wise config reads, as the legacy vm_get does.
+        let mut cap = [0u8; 8];
+        for i in 0..8u64 {
+            cap[i as usize] = bus.read_u8(base + 0x100 + i).unwrap();
+        }
+        assert_eq!(u64::from_le_bytes(cap), 2048, "1 MiB = 2048 sectors");
+        // A Linux-shaped superblock read: three descriptors
+        // [outhdr(16, readable), data(1024, writable),
+        //  status(1, writable)] for sector 2 (byte 1024).
+        let hdr = RAM_BASE + 0x20000;
+        let data = RAM_BASE + 0x21000;
+        let status = RAM_BASE + 0x22000;
+        let mut desc = [0u8; 48];
+        desc[0..8].copy_from_slice(&hdr.to_le_bytes());
+        desc[8..12].copy_from_slice(&16u32.to_le_bytes());
+        desc[12..14].copy_from_slice(&1u16.to_le_bytes()); // F_NEXT
+        desc[14..16].copy_from_slice(&1u16.to_le_bytes());
+        desc[16..24].copy_from_slice(&data.to_le_bytes());
+        desc[24..28].copy_from_slice(&1024u32.to_le_bytes());
+        desc[28..30].copy_from_slice(&3u16.to_le_bytes()); // F_NEXT|F_WRITE
+        desc[30..32].copy_from_slice(&2u16.to_le_bytes());
+        desc[32..40].copy_from_slice(&status.to_le_bytes());
+        desc[40..44].copy_from_slice(&1u32.to_le_bytes());
+        desc[44..46].copy_from_slice(&2u16.to_le_bytes()); // F_WRITE
+        bus.write_ram(block, &desc);
+        let mut avail = [0u8; 6];
+        avail[2..4].copy_from_slice(&1u16.to_le_bytes()); // idx = 1
+        avail[4..6].copy_from_slice(&0u16.to_le_bytes()); // ring[0] = head 0
+        bus.write_ram(block + 128 * 16, &avail);
+        let mut h = [0u8; 16];
+        h[0..4].copy_from_slice(&0u32.to_le_bytes()); // READ
+        h[8..16].copy_from_slice(&2u64.to_le_bytes()); // sector 2
+        bus.write_ram(hdr, &h);
+        // QueueNotify drains the queue synchronously.
+        bus.write_u32(base + 0x050, 0).unwrap();
+        // The data buffer holds the disk bytes, status byte is 0.
+        let off = (data - RAM_BASE) as usize;
+        assert_eq!(&bus.ram[off..off + 1024], &image[1024..2048]);
+        assert_eq!(bus.ram[(status - RAM_BASE) as usize], 0);
+        // The used ring has one entry: id 0, len 1024 + 1 (status).
+        let used = block + crate::virtio::legacy_used_offset(128) as u64;
+        let uoff = (used - RAM_BASE) as usize;
+        assert_eq!(u16::from_le_bytes([bus.ram[uoff + 2], bus.ram[uoff + 3]]), 1);
+        assert_eq!(
+            u32::from_le_bytes(bus.ram[uoff + 4..uoff + 8].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(bus.ram[uoff + 8..uoff + 12].try_into().unwrap()),
+            1025
+        );
+        // Completion is visible to the guest two ways: the
+        // device's InterruptStatus bit, and the PLIC line for
+        // the slot (blk = irq 1). Without the PLIC line Linux
+        // never runs virtio_blk's completion handler.
+        assert_ne!(bus.virtio[0].interrupt_status & 1, 0);
+        assert_ne!(
+            bus.plic.pending & (1 << 1),
+            0,
+            "virtio-blk completion must raise PLIC irq 1"
+        );
     }
 }

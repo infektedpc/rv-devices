@@ -318,7 +318,19 @@ impl VirtioMmio {
         // bring-up — would unmount the disk it is about to use
         // (capacity back to 0, every read OutOfRange).
         let disk = self.blk.take().map(|b| (b.disk, b.capacity_sectors));
+        // The guest page shift/size are TRANSPORT state, not
+        // device state: QEMU's soft reset (the Status=0 path,
+        // `virtio_mmio_soft_reset`) leaves them alone — only a
+        // full system reset clears them. Linux writes
+        // GuestPageSize in `virtio_mmio_probe`, BEFORE the reset
+        // in `register_virtio_device`, and never writes it again;
+        // wiping the shift here made QueuePFN land at `PFN << 0`
+        // and the queues never got processed, so Linux 7.4's
+        // superblock read timed out with EIO (round 8).
+        let (page_shift, page_size) = (self.guest_page_shift, self.guest_page_size);
         *self = Self::new_mode(kind, legacy);
+        self.guest_page_shift = page_shift;
+        self.guest_page_size = page_size;
         if let (Some(blk), Some((image, sectors))) = (&mut self.blk, disk) {
             blk.disk = image;
             blk.capacity_sectors = sectors;
@@ -1299,7 +1311,11 @@ mod tests {
         assert_eq!(blk.status, 0xf);
         blk.write(0x070, 0);
         assert_eq!(blk.status, 0);
-        // A reset restores the legacy defaults (page shift included).
+        // A reset restores the legacy defaults; the page
+        // shift/size were never written here, so they stay 0. (A
+        // GuestPageSize written before a reset SURVIVES it — see
+        // the Linux legacy-blk test in system.rs — because QEMU's
+        // soft reset leaves the transport registers alone.)
         assert_eq!(blk.guest_page_shift, 0);
         assert_eq!(blk.guest_page_size, 0);
         // Modern mode: version 2, VERSION_1 offered in the high bank.

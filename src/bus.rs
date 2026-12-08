@@ -222,6 +222,18 @@ impl SystemBus {
             }
             VirtioDeviceKind::Unused => {}
         }
+        // A completed queue raises the slot's PLIC line (blk = irq 1,
+        // gpu = 2, input = 3, per the DTB) while the device's
+        // InterruptStatus is set — level-triggered, like QEMU's
+        // virtio-mmio IRQ line. Without it the guest never runs its
+        // virtio interrupt handler and a completion sits unnoticed
+        // until the block layer times out (Linux 7.4's superblock
+        // read EIO, round 8). The PLIC's enable bits gate delivery,
+        // so a guest that never enabled the source (RustOS enables
+        // only UART irq 10) sees nothing.
+        if slot < 3 && self.virtio[slot].interrupt_status != 0 {
+            self.plic.set_pending(slot as u32 + 1, true);
+        }
     }
 
     /// 32-bit MMIO read. Returns Some if the address is a 32-bit MMIO
