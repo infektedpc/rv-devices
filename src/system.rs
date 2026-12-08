@@ -1108,7 +1108,7 @@ mod tests {
         assert_eq!(emu.cpu.pc, KERNEL_FLAT_LOAD);
         // OpenSBI-style handoff: S-mode, delegation, a0/a1.
         assert_eq!(emu.cpu.privilege, PrivilegeMode::Supervisor);
-        assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb109);
+        assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb149);
         assert_eq!(emu.cpu.csrs.raw(CSR_MIDELEG), 0x222);
         assert_eq!(emu.cpu.reg(10), 0); // a0 = hartid
         let dtb_addr = RAM_BASE + emu.ram_size - DTB_OFFSET_FROM_TOP;
@@ -1142,7 +1142,7 @@ mod tests {
             .expect("ELF kernel loads");
         assert_eq!(info.entry, RAM_BASE);
         assert_eq!(emu.cpu.privilege, PrivilegeMode::Supervisor);
-        assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb109);
+        assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb149);
         assert_eq!(emu.cpu.reg(10), 0);
         assert_eq!(
             emu.cpu.reg(11),
@@ -1255,7 +1255,7 @@ mod tests {
         }
         // S-mode handoff as usual.
         assert_eq!(emu.cpu.privilege, PrivilegeMode::Supervisor);
-        assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb109);
+        assert_eq!(emu.cpu.csrs.raw(CSR_MEDELEG), 0xb149);
         assert_eq!(emu.cpu.reg(10), 0);
         assert_eq!(emu.cpu.reg(11), dtb_addr);
     }
